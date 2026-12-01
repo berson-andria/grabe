@@ -1,0 +1,485 @@
+# ==============================================================================
+# grabe — L3a Argument Regex Signatures
+# ==============================================================================
+# Each [[rule]] defines one detection pattern.
+#
+# Fields:
+#   id          Unique snake_case identifier (used in logs and allowlist overrides).
+#   category    ThreatTag variant: "reverse_shell" | "data_exfil" | "download_exec" |
+#               "persistence" | "recon" | "obfuscated" | "priv_esc"
+#   score       Float 0.0–1.0 added to the event score when the pattern matches.
+#               Rules with high certainty should use 0.7–0.9; ambiguous signals 0.2–0.4.
+#   pattern     Rust regex applied case-insensitively to the full cmdline string.
+#               Write patterns as if the attacker knows the allowlist — be paranoid.
+#   description Human-readable note explaining what the pattern catches and why.
+#
+# ORDERING: Rules are evaluated in file order; ALL matching rules accumulate
+# (scores are summed, clamped to 1.0 by the analyzer). There is no early exit.
+#
+# HOT-RELOAD: grabe-daemon watches this file for changes and reloads it without
+# restart (via notify). Modified rules take effect on the next event.
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# REVERSE SHELL
+# Commands that establish an outbound interactive shell back to the attacker.
+# These are high-confidence signals because a browser has no legitimate reason
+# to open a listening or connecting shell.
+# ------------------------------------------------------------------------------
+
+[[rule]]
+id          = "rs_bash_i"
+category    = "reverse_shell"
+score       = 0.85
+pattern     = r"bash\s+-i\s*>?&?\s*/dev/tcp/"
+description = "Classic bash /dev/tcp reverse shell: bash -i >& /dev/tcp/host/port 0>&1"
+
+[[rule]]
+id          = "rs_nc_exec"
+category    = "reverse_shell"
+score       = 0.85
+pattern     = r"nc(?:at)?\s+.*-e\s+(?:/bin/|/usr/bin/)?(?:bash|sh|zsh|dash)"
+description = "Netcat reverse shell using -e flag to exec a shell"
+
+[[rule]]
+id          = "rs_nc_mkfifo"
+category    = "reverse_shell"
+score       = 0.80
+pattern     = r"mkfifo\s+.*(?:nc|ncat|netcat).*(?:bash|sh|zsh)"
+description = "Named-pipe netcat reverse shell (no -e required variant)"
+
+[[rule]]
+id          = "rs_python_socket"
+category    = "reverse_shell"
+score       = 0.85
+pattern     = r#"python[23]?\s+-c\s+.*socket\.connect\s*\("#
+description = "Python one-liner reverse shell via socket.connect()"
+
+[[rule]]
+id          = "rs_python_pty"
+category    = "reverse_shell"
+score       = 0.80
+pattern     = r"python[23]?\s+-c\s+.*pty\.spawn"
+description = "Python pty.spawn shell upgrade, often used after initial RCE"
+
+[[rule]]
+id          = "rs_perl_socket"
+category    = "reverse_shell"
+score       = 0.85
+pattern     = r"perl\s+-e\s+.*socket\s*\("
+description = "Perl one-liner reverse shell using Socket module"
+
+[[rule]]
+id          = "rs_ruby_socket"
+category    = "reverse_shell"
+score       = 0.85
+pattern     = r"ruby\s+-rsocket\s+-e"
+description = "Ruby reverse shell via -rsocket require"
+
+[[rule]]
+id          = "rs_php_socket"
+category    = "reverse_shell"
+score       = 0.85
+pattern     = r"php\s+-r\s+.*fsockopen"
+description = "PHP reverse shell via fsockopen()"
+
+[[rule]]
+id          = "rs_socat"
+category    = "reverse_shell"
+score       = 0.80
+pattern     = r"socat\s+.*exec:.*(?:bash|sh|zsh)"
+description = "Socat reverse shell with EXEC: target"
+
+[[rule]]
+id          = "rs_powershell_tcpclient"
+category    = "reverse_shell"
+score       = 0.85
+pattern     = r"(?i)(?:powershell|pwsh).*Net\.Sockets\.TCPClient"
+description = "PowerShell reverse shell via Net.Sockets.TCPClient"
+
+[[rule]]
+id          = "rs_powershell_iex_downloadstring"
+category    = "reverse_shell"
+score       = 0.80
+pattern     = r"(?i)(?:powershell|pwsh).*IEX\s*\(.*DownloadString"
+description = "PowerShell IEX(DownloadString(...)) — remote code execution"
+
+# ------------------------------------------------------------------------------
+# DATA EXFILTRATION
+# Commands that read sensitive local data and send it out of the machine.
+# Pay attention to: SSH keys, browser data, /etc/passwd, env vars, clipboard.
+# ------------------------------------------------------------------------------
+
+[[rule]]
+id          = "exfil_curl_data"
+category    = "data_exfil"
+score       = 0.70
+pattern     = r"curl\s+.*-d\s+@"
+description = "curl -d @file — POST a local file to a remote URL"
+
+[[rule]]
+id          = "exfil_curl_find_ssh"
+category    = "data_exfil"
+score       = 0.90
+pattern     = r"find\s+.*(?:\.ssh|id_rsa|\.gnupg|\.netrc).*curl"
+description = "find SSH/GPG credential files then exfil via curl"
+
+[[rule]]
+id          = "exfil_wget_post"
+category    = "data_exfil"
+score       = 0.70
+pattern     = r"wget\s+.*--post-(?:data|file)"
+description = "wget --post-file / --post-data — sending local data out"
+
+[[rule]]
+id          = "exfil_cat_pipe_curl"
+category    = "data_exfil"
+score       = 0.75
+pattern     = r"cat\s+(?:/etc/(?:passwd|shadow|hosts)|~/?\.\w+)\s*\|.*(?:curl|wget|nc)"
+description = "cat sensitive file | curl|wget|nc — direct text exfil"
+
+[[rule]]
+id          = "exfil_env_curl"
+category    = "data_exfil"
+score       = 0.70
+pattern     = r"(?:env|printenv|export)\s*.*\|.*(?:curl|wget|nc|base64)"
+description = "Dump environment variables and pipe to outbound tool"
+
+[[rule]]
+id          = "exfil_browser_cookies"
+category    = "data_exfil"
+score       = 0.80
+pattern     = r"(?:cp|cat|sqlite3)\s+.*(?:cookies\.sqlite|sessionstore\.jsonlz4|key[34]\.db|logins\.json)"
+description = "Access Firefox/Tor Browser credential and cookie stores"
+
+[[rule]]
+id          = "exfil_dnscat"
+category    = "data_exfil"
+score       = 0.80
+pattern     = r"(?:dnscat|dns-exfil)"
+description = "DNS-based exfiltration tools"
+
+# ------------------------------------------------------------------------------
+# DOWNLOAD + EXECUTE
+# A one-two punch: fetch a payload from the network, then run it.
+# Each step alone may be low-risk; together they are high-risk.
+# Note: the temporal correlator also catches split wget→exec sequences.
+# ------------------------------------------------------------------------------
+
+[[rule]]
+id          = "dlexec_curl_sh"
+category    = "download_exec"
+score       = 0.90
+pattern     = r"curl\s+.*\|\s*(?:bash|sh|zsh|dash|python[23]?|perl|ruby)"
+description = "curl URL | sh — classic drive-by shell execution"
+
+[[rule]]
+id          = "dlexec_wget_sh"
+category    = "download_exec"
+score       = 0.90
+pattern     = r"wget\s+.*\|\s*(?:bash|sh|zsh|dash|python[23]?)"
+description = "wget -O- URL | sh — same as curl|sh variant"
+
+[[rule]]
+id          = "dlexec_wget_chmod"
+category    = "download_exec"
+score       = 0.70
+pattern     = r"wget\s+.*(?:/tmp/|/dev/shm/).*&&\s*chmod\s+\+x"
+description = "wget to /tmp or /dev/shm then chmod +x (stage 1 of download-exec)"
+
+[[rule]]
+id          = "dlexec_curl_tmp"
+category    = "download_exec"
+score       = 0.70
+pattern     = r"curl\s+.*-[oO]\s+(?:/tmp/|/dev/shm/)"
+description = "curl output to temp path (potential stage 1)"
+
+[[rule]]
+id          = "dlexec_powershell_downloadfile"
+category    = "download_exec"
+score       = 0.80
+pattern     = r"(?i)(?:powershell|pwsh).*DownloadFile.*Start-Process"
+description = "PowerShell DownloadFile then Start-Process — Windows download+exec"
+
+[[rule]]
+id          = "dlexec_bitsadmin"
+category    = "download_exec"
+score       = 0.75
+pattern     = r"(?i)bitsadmin\s+/transfer"
+description = "BITS transfer job — LOLBin used to fetch payloads without curl/wget"
+
+[[rule]]
+id          = "dlexec_certutil"
+category    = "download_exec"
+score       = 0.75
+pattern     = r"(?i)certutil\s+.*-urlcache\s+.*-f\s+http"
+description = "certutil -urlcache -f — Windows LOLBin download technique"
+
+# ------------------------------------------------------------------------------
+# PERSISTENCE
+# Commands that make a payload survive reboots or login events.
+# ------------------------------------------------------------------------------
+
+[[rule]]
+id          = "persist_crontab"
+category    = "persistence"
+score       = 0.80
+pattern     = r"crontab\s+-[le]|echo\s+.*\*.*crontab"
+description = "Modifying or reading crontab entries"
+
+[[rule]]
+id          = "persist_cron_file"
+category    = "persistence"
+score       = 0.75
+pattern     = r"(?:>>|tee\s+)(?:/etc/cron\.|/var/spool/cron/)"
+description = "Appending to cron directories"
+
+[[rule]]
+id          = "persist_systemd"
+category    = "persistence"
+score       = 0.75
+pattern     = r"(?:cp|mv|tee)\s+.*\.service.*(?:/etc/systemd|/usr/lib/systemd|~/.config/systemd)"
+description = "Dropping a systemd unit file into a persistent path"
+
+[[rule]]
+id          = "persist_rc_local"
+category    = "persistence"
+score       = 0.70
+pattern     = r"(?:>>|tee)\s+/etc/rc\.(?:local|d/)"
+description = "Appending to rc.local or rc.d startup scripts"
+
+[[rule]]
+id          = "persist_bashrc"
+category    = "persistence"
+score       = 0.65
+pattern     = r"(?:>>|tee)\s+~/?\.\w*(?:bashrc|profile|bash_profile|zshrc|zprofile)"
+description = "Appending to shell startup dot-files"
+
+[[rule]]
+id          = "persist_registry_run"
+category    = "persistence"
+score       = 0.80
+pattern     = r"(?i)reg(?:\.exe)?\s+add.*(?:Run|RunOnce|CurrentVersion\\Run)"
+description = "Windows registry Run/RunOnce key persistence"
+
+[[rule]]
+id          = "persist_schtask"
+category    = "persistence"
+score       = 0.80
+pattern     = r"(?i)schtasks\s+/create"
+description = "Windows scheduled task creation"
+
+[[rule]]
+id          = "persist_at_cmd"
+category    = "persistence"
+score       = 0.65
+pattern     = r"(?i)\bat\.exe\b"
+description = "Legacy Windows AT command scheduler (LOLBin)"
+
+[[rule]]
+id          = "persist_xdg_autostart"
+category    = "persistence"
+score       = 0.70
+pattern     = r"(?:cp|mv|tee)\s+.*\.desktop.*(?:autostart|\.config/autostart)"
+description = "Dropping a .desktop autostart entry (Linux XDG)"
+
+# ------------------------------------------------------------------------------
+# RECONNAISSANCE
+# Commands that profile the system, users, and running processes.
+# Each is low-score individually; the temporal correlator accumulates them.
+# ------------------------------------------------------------------------------
+
+[[rule]]
+id          = "recon_id"
+category    = "recon"
+score       = 0.30
+pattern     = r"\bid\b|\bwhoami\b"
+description = "Current user/group identity query"
+
+[[rule]]
+id          = "recon_uname"
+category    = "recon"
+score       = 0.25
+pattern     = r"\buname\s+-[a-zA-Z]*a"
+description = "Full OS/kernel info dump (uname -a)"
+
+[[rule]]
+id          = "recon_hostname"
+category    = "recon"
+score       = 0.20
+pattern     = r"\bhostname\b|\buname\s+-n\b"
+description = "Hostname query"
+
+[[rule]]
+id          = "recon_ifconfig"
+category    = "recon"
+score       = 0.30
+pattern     = r"\b(?:ifconfig|ip\s+addr|ip\s+a\b)"
+description = "Network interface / IP address enumeration"
+
+[[rule]]
+id          = "recon_passwd"
+category    = "recon"
+score       = 0.45
+pattern     = r"cat\s+/etc/(?:passwd|shadow|group)"
+description = "Reading user database files"
+
+[[rule]]
+id          = "recon_ps"
+category    = "recon"
+score       = 0.20
+pattern     = r"\bps\s+(?:-[a-zA-Z]*)?(?:aux|ef)\b"
+description = "Full process list dump"
+
+[[rule]]
+id          = "recon_history"
+category    = "recon"
+score       = 0.40
+pattern     = r"cat\s+~/?\.\w*history\b|history\s+-[a-zA-Z]*r"
+description = "Reading shell command history"
+
+[[rule]]
+id          = "recon_suid"
+category    = "recon"
+score       = 0.50
+pattern     = r"find\s+/\s+.*-perm\s+-[u0-9]*[46]000"
+description = "Searching for SUID/SGID binaries — precursor to priv-esc"
+
+[[rule]]
+id          = "recon_env"
+category    = "recon"
+score       = 0.30
+pattern     = r"\benv\b|\bprintenv\b|\bset\b\s+(?:--?|\s*$)"
+description = "Full environment variable dump"
+
+[[rule]]
+id          = "recon_netstat"
+category    = "recon"
+score       = 0.25
+pattern     = r"\b(?:netstat|ss)\s+.*-[a-zA-Z]*(?:tun|an)"
+description = "Network connection / listening port enumeration"
+
+# ------------------------------------------------------------------------------
+# OBFUSCATION
+# Attempts to hide command intent through encoding or indirection.
+# These are medium-high signals because a browser never legitimately encodes
+# commands before passing them to a shell.
+# ------------------------------------------------------------------------------
+
+[[rule]]
+id          = "obfus_base64_eval"
+category    = "obfuscated"
+score       = 0.80
+pattern     = r"(?:eval|exec)\s*\$?\(.*base64\s+-d"
+description = "eval/exec of base64-decoded content — classic obfuscation"
+
+[[rule]]
+id          = "obfus_base64_pipe_sh"
+category    = "obfuscated"
+score       = 0.80
+pattern     = r"base64\s+-d.*\|\s*(?:bash|sh|zsh|dash|python[23]?)"
+description = "base64 -d | sh — decode and pipe directly to shell"
+
+[[rule]]
+id          = "obfus_hex_decode"
+category    = "obfuscated"
+score       = 0.70
+pattern     = r"\\x[0-9a-fA-F]{2}(?:\\x[0-9a-fA-F]{2}){4,}"
+description = "Long hex-escape sequence in cmdline — likely encoded shellcode/command"
+
+[[rule]]
+id          = "obfus_printf_escape"
+category    = "obfuscated"
+score       = 0.65
+pattern     = r"printf\s+['\"]*\\\\[0-9]+.*\|\s*(?:bash|sh)"
+description = "printf with octal/hex escapes piped to shell"
+
+[[rule]]
+id          = "obfus_powershell_encoded"
+category    = "obfuscated"
+score       = 0.85
+pattern     = r"(?i)(?:powershell|pwsh).*-[Ee]n[Cc](?:odedCommand)?"
+description = "PowerShell -EncodedCommand / -enc — base64-encoded PS command"
+
+[[rule]]
+id          = "obfus_powershell_bypass"
+category    = "obfuscated"
+score       = 0.75
+pattern     = r"(?i)(?:powershell|pwsh).*-[Ee]xecution[Pp]olicy\s+[Bb]ypass"
+description = "PowerShell execution policy bypass"
+
+[[rule]]
+id          = "obfus_var_indirect"
+category    = "obfuscated"
+score       = 0.60
+pattern     = r#"\$\{[A-Za-z_]\w*\[[0-9]+\]\}"#
+description = "Shell array/index variable indirection used to spell out commands character by character"
+
+[[rule]]
+id          = "obfus_rev_string"
+category    = "obfuscated"
+score       = 0.60
+pattern     = r"(?:rev\s+<<<|echo.*\|\s*rev)\s*.*(?:bash|sh|curl|wget)"
+description = "Reversed string decoded and executed — basic static analysis evasion"
+
+# ------------------------------------------------------------------------------
+# PRIVILEGE ESCALATION
+# Attempts to gain root or higher-privileged execution.
+# ------------------------------------------------------------------------------
+
+[[rule]]
+id          = "privesc_sudo_l"
+category    = "priv_esc"
+score       = 0.40
+pattern     = r"\bsudo\s+-[a-zA-Z]*l\b"
+description = "sudo -l — listing sudo privileges (recon for priv-esc)"
+
+[[rule]]
+id          = "privesc_sudo_shell"
+category    = "priv_esc"
+score       = 0.80
+pattern     = r"\bsudo\s+(?:/bin/)?(?:bash|sh|zsh|dash)\b"
+description = "sudo bash/sh — direct privilege escalation to root shell"
+
+[[rule]]
+id          = "privesc_su"
+category    = "priv_esc"
+score       = 0.55
+pattern     = r"\bsu\s+-\s*(?:root)?(?:\s|$)"
+description = "su - root — switch to root user"
+
+[[rule]]
+id          = "privesc_suid_exploit"
+category    = "priv_esc"
+score       = 0.70
+pattern     = r"find\s+/\s+.*-perm\s+-[u0-9]*4000.*-exec"
+description = "Find SUID binaries and execute them — priv-esc via SUID"
+
+[[rule]]
+id          = "privesc_chmod_suid"
+category    = "priv_esc"
+score       = 0.80
+pattern     = r"chmod\s+[ugo+]*s\s+(?:/bin/|/usr/bin/)?(?:bash|sh|python)"
+description = "Setting SUID bit on a shell binary"
+
+[[rule]]
+id          = "privesc_pkexec"
+category    = "priv_esc"
+score       = 0.70
+pattern     = r"\bpkexec\b.*(?:bash|sh|zsh|id|chmod)"
+description = "pkexec used to run a shell or priv-esc tool (see CVE-2021-4034)"
+
+[[rule]]
+id          = "privesc_wmic"
+category    = "priv_esc"
+score       = 0.70
+pattern     = r"(?i)\bwmic\b.*(?:process|call|create)"
+description = "WMIC process creation — Windows LOLBin often used in priv-esc chains"
+
+[[rule]]
+id          = "privesc_runas"
+category    = "priv_esc"
+score       = 0.70
+pattern     = r"(?i)\brunas\b.*(?:/user:administrator|/savecred)"
+description = "Windows runas with administrator or saved credential reuse"
+

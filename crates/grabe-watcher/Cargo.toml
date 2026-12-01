@@ -1,17 +1,19 @@
 [package]
 name = "grabe-watcher"
 version = "0.1.0"
-edition = "2024"
+edition = "2021"
+description = "Tor Browser process discovery + version detection (G1, G7)"
 
 [dependencies]
-grabe-events = { workspace = true }
-semver    = { workspace = true }
-serde     = { workspace = true }
-sysinfo   = { workspace = true }
-thiserror = { workspace = true }
-toml      = { workspace = true }
-tokio     = { workspace = true }
-tracing   = { workspace = true }
+grabe-events = { path = "../grabe-events" }
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+sysinfo = "0.30"
+thiserror = "1"
+toml = "0.8"
+tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
+tracing = "0.1"
 
 [dev-dependencies]
-tempfile = { workspace = true }
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "sync", "time", "macros", "rt-multi-thread"] }

@@ -17,6 +17,9 @@ tokio     = { workspace = true }
 tracing   = { workspace = true }
 thiserror = { workspace = true }
 
+[dev-dependencies]
+tempfile = { workspace = true }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 procfs = { workspace = true }          # L2 memory maps
 

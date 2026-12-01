@@ -1,0 +1,120 @@
+# ==============================================================================
+# grabe — Generic Fallback Allowlist
+# ==============================================================================
+# This file is loaded by `grabe-watcher` (G7) when no version-pinned allowlist
+# (e.g. `allowlists/<version>.toml`) matches the running Tor Browser bundle.
+#
+# DESIGN PRINCIPLE:
+# Assume the attacker knows the allowlist. An allowlist is a coarse first filter,
+# not a security guarantee. Any executable listed here merely passes the initial
+# whitelist check; it must STILL undergo full L2–L5 analysis:
+#   - L1: Binary identity (in version-pinned allowlists with SHA-256 hashes)
+#   - L2: Call context / memory map (checks calling thread/module origin)
+#   - L3a: Command-line regex patterns
+#   - L3b: NLP semantic intent classifier (catches obfuscated malicious intent)
+#   - L4: Behavioral sequencing (expected lifecycle state machine)
+#   - L5: Anomaly scoring (deviation from normal Tor Browser process graphs)
+# ==============================================================================
+
+version = "generic"
+
+# ------------------------------------------------------------------------------
+# allowed_exe: Executables Tor Browser is expected to spawn or delegate to.
+# Matches process creation events (execve on Linux, CreateProcess on Windows).
+# ------------------------------------------------------------------------------
+allowed_exe = [
+    # --------------------------------------------------------------------------
+    # 1. Core Browser Processes (Gecko Multi-Process Architecture)
+    # The parent process spawns content processes (with `-contentproc` flags) for
+    # web content, GPU compositing, socket/networking, utility, and media decoding.
+    # --------------------------------------------------------------------------
+    "firefox",
+    "firefox.real",
+    "firefox.exe",
+    "tor-browser",
+    "tor-browser.exe",
+
+    # --------------------------------------------------------------------------
+    # 2. Core Tor Routing Daemon
+    # Spawned by the main Firefox process at browser launch to create and manage
+    # onion routing circuits, local SOCKS5 proxy, and control port IPC.
+    # Typically located at: Browser/TorBrowser/Tor/tor(.exe)
+    # --------------------------------------------------------------------------
+    "tor",
+    "tor.exe",
+
+    # --------------------------------------------------------------------------
+    # 3. Pluggable Transports (Censorship Circumvention Helpers)
+    # When bridges are configured, the Tor daemon spawns these child processes
+    # to obfuscate or disguise traffic across restrictive firewalls.
+    # Typically located at: Browser/TorBrowser/Tor/PluggableTransports/
+    # --------------------------------------------------------------------------
+    # Lyrebird (replaces obfs4proxy; supports obfs4, scramblesuit, webtunnel)
+    "lyrebird",
+    "lyrebird.exe",
+    # Legacy obfs4proxy (used in Tor Browser 12.x / 13.x releases)
+    "obfs4proxy",
+    "obfs4proxy.exe",
+    # Snowflake (routes through ephemeral WebRTC volunteer proxies)
+    "snowflake-client",
+    "snowflake-client.exe",
+    # Conjure (routes through phantom host / collateral stations)
+    "conjure-client",
+    "conjure-client.exe",
+    # Standalone WebTunnel helper
+    "webtunnel",
+    "webtunnel.exe",
+
+    # --------------------------------------------------------------------------
+    # 4. Internal Maintenance & Diagnostic Utilities
+    # Maintenance processes bundled with Tor Browser and Gecko ESR.
+    # --------------------------------------------------------------------------
+    # Tor Browser internal updater (verifies MAR signature before apply)
+    "updater",
+    "updater.exe",
+    # Gecko crash dump analyzer (reads minidumps on abnormal termination)
+    "minidump-analyzer",
+    "minidump-analyzer.exe",
+    # Gecko telemetry / shutdown ping sender (disabled in Tor Browser, present in Gecko tree)
+    "pingsender",
+    "pingsender.exe",
+    # Windows default browser agent
+    "default-browser-agent.exe",
+
+    # --------------------------------------------------------------------------
+    # 5. OS Desktop Integration & File Hand-off
+    # Triggered when user explicitly requests: "Open Containing Folder", "Save File",
+    # or opening an external download.
+    #
+    # CAUTION (LOLBin Risk):
+    # These binaries are common targets for living-off-the-land attacks.
+    # While they must be whitelisted to allow legitimate file/folder opens,
+    # the Analyzer's L3 layers MUST strictly examine arguments to prevent command
+    # execution or argument injection (e.g., passing malicious URI handlers).
+    # --------------------------------------------------------------------------
+    # Linux FreeDesktop / GNOME / KDE desktop openers & dialogs
+    "xdg-open",
+    "gio",
+    "zenity",
+    "kdialog",
+    # Windows Shell Explorer (invoked for "Open Containing Folder")
+    "explorer.exe",
+]
+
+# ------------------------------------------------------------------------------
+# [[binary]] entries (L1 Identity Verification)
+# ------------------------------------------------------------------------------
+# In generic.toml, binary entries are omitted because exact SHA-256 hashes
+# differ per version and per build architecture.
+#
+# In version-pinned allowlists (`allowlists/<version>.toml`), include entries
+# relative to the bundle's `Browser` app directory, for example:
+#
+# [[binary]]
+# path = "firefox"
+# sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+#
+# [[binary]]
+# path = "libxul.so"  # or xul.dll on Windows
+# sha256 = "..."
+# ------------------------------------------------------------------------------

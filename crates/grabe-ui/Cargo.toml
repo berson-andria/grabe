@@ -2,6 +2,22 @@
 name = "grabe-ui"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+description = "grabe tray app + alert window (Tauri)"
+
+[features]
+# Needed for release builds so assets are served from the embedded bundle.
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[build-dependencies]
+tauri-build = { version = "2" }
 
 [dependencies]
+grabe-events = { workspace = true }
+serde        = { workspace = true }
+serde_json   = { workspace = true }
+tauri        = { workspace = true, features = ["tray-icon", "image-png"] }
+tauri-plugin-notification = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

@@ -1,0 +1,103 @@
+# ==============================================================================
+# grabe — Version-Pinned Allowlist Template (<version>.toml)
+# ==============================================================================
+# Copy this file to `allowlists/<version>.toml` (e.g. `14.0.6.toml`).
+#
+# When `grabe-watcher` detects a running Tor Browser instance, it extracts
+# the version string from `application.ini` (e.g. `Version=14.0.6`) and attempts
+# to load `allowlists/<version>.toml`.
+#
+# If present and valid, `AllowlistSource::Pinned` is reported to the daemon.
+# If missing or corrupt, `grabe-watcher` falls back to `generic.toml` and emits
+# a warning (G7).
+# ==============================================================================
+
+version = "14.0.0"
+
+# ------------------------------------------------------------------------------
+# allowed_exe: Executables Tor Browser is expected to spawn or delegate to.
+# ------------------------------------------------------------------------------
+allowed_exe = [
+    # Core Browser Processes
+    "firefox",
+    "firefox.real",
+    "firefox.exe",
+    "tor-browser",
+    "tor-browser.exe",
+
+    # Core Tor Daemon
+    "tor",
+    "tor.exe",
+
+    # Pluggable Transports
+    "lyrebird",
+    "lyrebird.exe",
+    "snowflake-client",
+    "snowflake-client.exe",
+    "conjure-client",
+    "conjure-client.exe",
+    "webtunnel",
+    "webtunnel.exe",
+
+    # Internal Utilities
+    "updater",
+    "updater.exe",
+    "minidump-analyzer",
+    "minidump-analyzer.exe",
+
+    # Desktop / Shell Integration (subject to strict L3 argument analysis)
+    "xdg-open",
+    "gio",
+    "zenity",
+    "kdialog",
+    "explorer.exe",
+]
+
+# ------------------------------------------------------------------------------
+# [[binary]]: L1 Binary Identity & Cryptographic Hashing
+# Paths are relative to the Tor Browser `Browser` directory.
+# Hashes must match the official Tor Project release binaries for this version.
+# ------------------------------------------------------------------------------
+
+# --- Linux Binaries & Libraries ---
+# [[binary]]
+# path = "firefox"
+# sha256 = "<sha256_of_firefox_binary>"
+
+# [[binary]]
+# path = "libxul.so"
+# sha256 = "<sha256_of_libxul_so>"
+
+# [[binary]]
+# path = "TorBrowser/Tor/tor"
+# sha256 = "<sha256_of_tor_daemon>"
+
+# [[binary]]
+# path = "TorBrowser/Tor/PluggableTransports/lyrebird"
+# sha256 = "<sha256_of_lyrebird>"
+
+# [[binary]]
+# path = "TorBrowser/Tor/PluggableTransports/snowflake-client"
+# sha256 = "<sha256_of_snowflake_client>"
+
+# --- Windows Binaries & Libraries ---
+# [[binary]]
+# path = "firefox.exe"
+# sha256 = "<sha256_of_firefox_exe>"
+
+# [[binary]]
+# path = "xul.dll"
+# sha256 = "<sha256_of_xul_dll>"
+
+# [[binary]]
+# path = "TorBrowser/Tor/tor.exe"
+# sha256 = "<sha256_of_tor_exe>"
+
+# [[binary]]
+# path = "TorBrowser/Tor/PluggableTransports/lyrebird.exe"
+# sha256 = "<sha256_of_lyrebird_exe>"
+
+# [[binary]]
+# path = "TorBrowser/Tor/PluggableTransports/snowflake-client.exe"
+# sha256 = "<sha256_of_snowflake_client_exe>"
+
