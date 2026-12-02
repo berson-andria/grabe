@@ -9,7 +9,7 @@ score or marks an event as known-good. The accumulated score is clamped to
 
 | Layer | ProcessSpawn | FileWrite | SocketConnect | Status |
 |-------|:-----------:|:---------:|:-------------:|--------|
-| L0 — known threats | — | — | — | Stub: threat-list loading, hash/IOC matching, and structural rules are not implemented |
+| L0 — known threats | — | — | — | Threat-set loading is active; hash/IOC/structural matching is not implemented |
 | L1 — provenance | Yes | — | — | Active |
 | L2 — call origin | — | — | — | Stub |
 | L3a — argument signatures | Yes | — | — | Active |
@@ -41,12 +41,12 @@ works independently.
 
 ### L3a — argument signatures
 
-L3a matches each process command line against the existing
-[`patterns/signatures.toml`](../../patterns/signatures.toml) schema. Each matching
-rule's score and tag are passed to `Scorer`; its `id` is recorded in
-`ClassifiedEvent.matched_rules`. All matching rules fire. Rules can be loaded
-with `SignatureSet::load` and installed or hot-reloaded with
-`Analyzer::set_signatures`.
+L3a matches each process command line against the `pattern` entries loaded from
+[`threats/patterns.toml`](../../threats/patterns.toml). Each matching rule's
+weight and category tag are passed to `Scorer`; its `id` is recorded in
+`ClassifiedEvent.matched_rules`. All matching rules fire. Patterns are compiled
+with the rest of the threat set and installed or hot-reloaded as one validated
+`Arc<ThreatSet>`.
 
 The `CMDLINE_UNAVAILABLE` event flag adds the corresponding tag with a score
 delta of zero.
@@ -65,7 +65,8 @@ bands or routing thresholds.
 
 ## Not implemented yet
 
-- **Threat-list loader / L0:** threat hashes, IOCs, and structural rules.
+- **L0 matching:** threat hashes, IOCs, and structural rules are loaded and
+  validated, but do not yet score events.
 - **L2:** memory-map or call-origin checks.
 - **L3b:** NLP command-intent classification.
 - **L4:** known-bad sequencing.
@@ -76,23 +77,24 @@ bands or routing thresholds.
 ## API
 
 ```rust,ignore
-use grabe_analyzer::{Analyzer, AnalyzerContext};
+use grabe_analyzer::{threats::{ThreatSet, ThreatWatcher}, Analyzer, AnalyzerContext};
 use grabe_config::Config;
-use std::{path::PathBuf, sync::Arc};
+use std::{path::Path, path::PathBuf, sync::Arc};
 
-let mut analyzer = Analyzer::new(
+let (threats, report) = ThreatSet::load_dir(Path::new("threats"))?;
+// `report.files` contains the SHA-256 and byte size for every file loaded.
+let analyzer = Analyzer::new(
     Arc::new(Config::default()),
     AnalyzerContext { bundle_dir: Some(PathBuf::from("/opt/browser")) },
+    Arc::new(threats),
 );
-let signatures = grabe_analyzer::l3a::SignatureSet::load(
-    std::path::Path::new("patterns/signatures.toml"),
-)?;
-analyzer.set_signatures(Arc::new(signatures));
 ```
 
-`Analyzer::new` starts with an empty L3a signature set. Applications are
-responsible for loading the current signature file and replacing the set when
-it changes.
+`ThreatWatcher::start(Path::new("threats"))` loads the initial threat set and
+publishes subsequent valid sets through a Tokio watch receiver. Rejected
+reloads leave the current set untouched and are available through the
+watcher's rejection subscription. The loader validates all five files
+atomically; missing files mean that rule kind is empty.
 
 ## Tests
 

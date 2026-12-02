@@ -1,0 +1,32 @@
+[[rule]]
+id = "S001"
+description = "Browser process directly spawned a shell"
+kind = "process_spawn"
+parent_exe = ['(?i)[\\/](firefox|firefox\.real|firefox\.exe|tor-browser)$']
+exe = ['(?i)[\\/](sh|bash|dash|zsh|cmd\.exe|powershell\.exe|pwsh\.exe)$']
+weight = 0.6
+severity = "high"
+tags = ["KNOWN_THREAT"]
+
+[[rule]]
+id = "S002"
+description = "Executable launched from a temporary or world-writable location"
+kind = "process_spawn"
+exe = ['(?i)(?:^|[/\\])(?:tmp|var[/\\]tmp|dev[/\\]shm|temp)(?:[/\\]|$)']
+weight = 0.5
+severity = "medium"
+tags = ["KNOWN_THREAT"]
+
+[[rule]]
+id = "S003"
+description = "Write to a persistence location"
+kind = "file_write"
+path = [
+    '(?i)(?:^|[/\\])etc[/\\]cron',
+    '(?i)(?:^|[/\\])var[/\\]spool[/\\]cron[/\\]',
+    '(?i)[/\\]\.config[/\\]autostart[/\\]',
+    '(?i)[/\\]\.(?:bashrc|profile|zshrc)$',
+]
+weight = 0.7
+severity = "high"
+tags = ["PERSISTENCE"]

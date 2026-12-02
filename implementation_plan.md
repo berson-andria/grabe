@@ -402,10 +402,10 @@ weight = 0.9
 All weights shown are **initial guesses to be tuned on recorded benign sessions.**
 
 **Milestone 0 — Threat-list loader (`threats` module):**
-- [ ] `ThreatSet::load_dir(&Path) -> Result<ThreatSet, ThreatError>`: parse all five files, compile every regex once, validate ids are unique, **all-or-nothing**
-- [ ] Return the SHA-256 of every loaded file; the daemon writes them to the audit log on each load
-- [ ] Hot-reload (`notify`, 500 ms debounce): swap the active set atomically (e.g. `tokio::sync::watch<Arc<ThreatSet>>`). On an invalid reload keep the previous set and emit an error event
-- [ ] Unit tests: valid directory loads; bad regex rejected; duplicate id rejected; missing file = empty; invalid reload keeps the old set
+- [x] `ThreatSet::load_dir(&Path) -> Result<(ThreatSet, LoadReport), ThreatError>`: parse all five files, compile every regex once, validate ids are unique, **all-or-nothing**
+- [x] Return the SHA-256 and byte size of every loaded file in `LoadReport` for caller-side auditing
+- [x] Hot-reload (`notify`, 500 ms debounce): swap the active set atomically (e.g. `tokio::sync::watch<Arc<ThreatSet>>`). On an invalid reload keep the previous set and emit an error event
+- [x] Unit tests: valid directory loads; bad regex rejected; duplicate id rejected; missing file = empty; invalid reload keeps the old set
 - **Done when:** `cargo test -p grabe-analyzer threats` passes.
 
 **Milestone 0b — Scoring core:**

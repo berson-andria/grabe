@@ -6,6 +6,7 @@
 pub mod l1;
 pub mod l3a;
 pub mod scorer;
+pub mod threats;
 
 use grabe_config::Config;
 use grabe_events::{ClassifiedEvent, EventKind, RawEvent, RawEventFlags, ThreatTags};
@@ -23,22 +24,26 @@ pub struct AnalyzerContext {
 pub struct Analyzer {
     config: Arc<Config>,
     ctx: AnalyzerContext,
-    signatures: Arc<l3a::SignatureSet>,
+    threats: Arc<threats::ThreatSet>,
 }
 
 impl Analyzer {
     /// Create an analyzer with the supplied configuration and process context.
-    pub fn new(config: Arc<Config>, ctx: AnalyzerContext) -> Self {
+    pub fn new(
+        config: Arc<Config>,
+        ctx: AnalyzerContext,
+        threats: Arc<threats::ThreatSet>,
+    ) -> Self {
         Self {
             config,
             ctx,
-            signatures: Arc::new(l3a::SignatureSet::empty()),
+            threats,
         }
     }
 
-    /// Replace the L3a signature set after loading or hot-reloading its rules.
-    pub fn set_signatures(&mut self, sigs: Arc<l3a::SignatureSet>) {
-        self.signatures = sigs;
+    /// Replace the active threat rules after loading or hot-reloading them.
+    pub fn set_threats(&mut self, threats: Arc<threats::ThreatSet>) {
+        self.threats = threats;
     }
 
     /// Classify one event and return its accumulated score and tags.
@@ -58,7 +63,7 @@ impl Analyzer {
                 scorer.add(0.0, ThreatTags::CMDLINE_UNAVAILABLE, None);
             }
             l1::check(&event, &self.config, &self.ctx, &mut scorer);
-            l3a::check(&event, &self.signatures, &mut scorer);
+            l3a::check(&event, &self.threats, &mut scorer);
         }
         classified
     }
@@ -70,7 +75,11 @@ mod tests {
     use grabe_events::EventKind;
 
     fn analyzer(bundle_dir: Option<PathBuf>) -> Analyzer {
-        Analyzer::new(Arc::new(Config::default()), AnalyzerContext { bundle_dir })
+        Analyzer::new(
+            Arc::new(Config::default()),
+            AnalyzerContext { bundle_dir },
+            Arc::new(threats::ThreatSet::default()),
+        )
     }
 
     fn make_event(exe: &str, cmdline: &str) -> RawEvent {
@@ -105,15 +114,20 @@ mod tests {
     #[test]
     fn process_spawn_l3a_match_accumulates_and_records_rule_id() {
         let bundle = tempfile::tempdir().unwrap();
-        let signatures_path = bundle.path().join("signatures.toml");
+        let signatures_path = bundle.path().join("patterns.toml");
         std::fs::write(
             &signatures_path,
-            "[[rule]]\nid = 'test_rule'\ncategory = 'reverse_shell'\nscore = 0.25\npattern = 'bash'\n",
+            "[[pattern]]\nid = 'P001'\ncategory = 'reverse_shell'\nweight = 0.25\nregex = 'bash'\n",
         )
         .unwrap();
-        let signatures = l3a::SignatureSet::load(&signatures_path).unwrap();
-        let mut analyzer = analyzer(Some(bundle.path().to_path_buf()));
-        analyzer.set_signatures(Arc::new(signatures));
+        let threats = threats::ThreatSet::load_dir(bundle.path()).unwrap().0;
+        let analyzer = Analyzer::new(
+            Arc::new(Config::default()),
+            AnalyzerContext {
+                bundle_dir: Some(bundle.path().to_path_buf()),
+            },
+            Arc::new(threats),
+        );
 
         let classified = analyzer.classify(
             1,
@@ -122,7 +136,7 @@ mod tests {
 
         assert_eq!(classified.score, 0.25);
         assert!(classified.tags.contains(ThreatTags::REVERSE_SHELL));
-        assert_eq!(classified.matched_rules[0].as_str(), "test_rule");
+        assert_eq!(classified.matched_rules[0].as_str(), "P001");
     }
 
     #[test]

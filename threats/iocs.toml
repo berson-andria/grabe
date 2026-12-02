@@ -1,0 +1,6 @@
+[[ioc]]
+id = "I001"
+kind = "cidr"
+value = "203.0.113.0/24"
+source = "documentation range example"
+severity = "high"
