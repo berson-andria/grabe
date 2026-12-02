@@ -1,186 +1,220 @@
-//! # L1 — Binary Identity Check
+//! L1 executable-provenance signals.
 //!
-//! Compares the SHA-256 hash of the spawned executable against the version-pinned
-//! allowlist supplied by `grabe-watcher`.
-//!
-//! ## Scoring logic
-//!
-//! | Situation | Score delta | Tags |
-//! |-----------|------------|------|
-//! | Exe path matches an allowlist entry **and** hash matches | 0.0 (benign — no bump) | — |
-//! | Exe path matches an allowlist entry **but** hash differs | +0.90 | `INJECTED_CODE` |
-//! | Exe path is not in the allowlist at all | 0.0 (not L1's job — handled by policy) | — |
-//! | Allowlist has no `[[binary]]` entries (generic list) | 0.0 (skip hash check) | — |
-//! | File cannot be read for hashing | +0.15 | — (logged as warning) |
-//!
-//! ## Why only flag hash *mismatches*, not absences?
-//!
-//! The generic allowlist has no `[[binary]]` entries (hashes differ per version).
-//! Flagging every unlisted binary would cause constant false-positives under the
-//! generic list. The Policy Engine handles unlisted-but-unexpected binaries via its
-//! `allowed_exe` logic.
-//!
-//! ## Why `INJECTED_CODE` on hash mismatch?
-//!
-//! An attacker who renames a malicious binary to `firefox` or `tor` to pass the name
-//! check is exactly what this layer is designed to catch. The hash not matching a known
-//! Tor binary at that path is strong evidence of impersonation.
+//! The outside-bundle signal assumes every `ProcessSpawn` delivered here is
+//! from the monitored process tree. The interceptor's debug "forward everything"
+//! mode violates that precondition, so L1 must not be trusted in that mode.
 
-use grabe_events::{ClassifiedEvent, ThreatTag, ThreatTags};
-use grabe_watcher::{Allowlist, BinaryEntry};
-use sha2::{Digest, Sha256};
-use std::io;
+use crate::{AnalyzerContext, scorer::Scorer};
+use grabe_config::Config;
+use grabe_events::{EventKind, RawEvent, ThreatTags};
 use std::path::Path;
+use std::sync::Once;
+use std::time::{Duration, SystemTime};
 
-/// L1-specific error type.
-#[derive(Debug, thiserror::Error)]
-pub enum L1Error {
-    #[error("could not read executable for hashing ({path}): {source}")]
-    ReadExe {
-        path: String,
-        #[source]
-        source: io::Error,
-    },
+// Intended to move to configuration later.
+const RECENT_EXE_WINDOW: Duration = Duration::from_secs(10 * 60);
+static BUNDLE_DIR_WARNING: Once = Once::new();
+
+/// Add executable provenance signals to the running score.
+pub fn check(event: &RawEvent, config: &Config, ctx: &AnalyzerContext, scorer: &mut Scorer<'_>) {
+    check_at(event, config, ctx, scorer, SystemTime::now());
 }
 
-/// Hash the file at `path` with SHA-256 and return the lowercase hex digest.
-fn sha256_file(path: &Path) -> Result<String, L1Error> {
-    let bytes = std::fs::read(path).map_err(|e| L1Error::ReadExe {
-        path: path.display().to_string(),
-        source: e,
-    })?;
-    let digest = Sha256::digest(&bytes);
-    Ok(hex::encode(digest))
-}
-
-/// Find the allowlist entry whose `path` basename matches the exe basename,
-/// or whose `path` matches the exe path exactly (absolute path in allowlist).
-fn find_entry<'a>(exe: &Path, entries: &'a [BinaryEntry]) -> Option<&'a BinaryEntry> {
-    let exe_name = exe.file_name()?.to_string_lossy();
-    entries.iter().find(|e| {
-        let ep = Path::new(&e.path);
-        // Exact path match first; then basename-only match.
-        ep == exe || ep.file_name().map_or(false, |n| n.to_string_lossy() == exe_name)
-    })
-}
-
-/// Run the L1 check and mutate `ce` in place.
-///
-/// Does nothing if the allowlist has no `[[binary]]` entries (generic allowlist).
-pub fn check(event: &grabe_events::RawEvent, allowlist: &Allowlist, ce: &mut ClassifiedEvent) {
-    if allowlist.binary.is_empty() {
-        // Generic allowlist — no hashes to compare against.
+fn check_at(
+    event: &RawEvent,
+    config: &Config,
+    ctx: &AnalyzerContext,
+    scorer: &mut Scorer<'_>,
+    now: SystemTime,
+) {
+    if event.event_kind != EventKind::ProcessSpawn {
         return;
     }
 
     let exe = Path::new(event.exe_path.as_str());
-    let Some(entry) = find_entry(exe, &allowlist.binary) else {
-        // Binary is not in the allowlist → not L1's concern.
-        return;
-    };
-
-    // We have a matching entry — verify the hash.
-    match sha256_file(exe) {
-        Ok(actual) => {
-            if actual.to_ascii_lowercase() != entry.sha256.to_ascii_lowercase() {
-                tracing::warn!(
-                    pid = event.pid,
-                    exe  = %exe.display(),
-                    expected = %entry.sha256,
-                    actual   = %actual,
-                    "L1: hash mismatch — possible binary impersonation"
+    match ctx.bundle_dir.as_deref() {
+        Some(bundle_dir) => {
+            if !exe.starts_with(bundle_dir) {
+                scorer.add(
+                    config.weights.l1_exe_outside_bundle,
+                    ThreatTags::empty(),
+                    None,
                 );
-                ce.bump(0.90, ThreatTag::InjectedCode.flag());
-            } else {
-                tracing::debug!(pid = event.pid, exe = %exe.display(), "L1: hash OK");
             }
         }
-        Err(e) => {
-            // Could not read the file (permissions, race condition after exec).
-            // Assign a low suspicion score — not conclusive, but worth logging.
-            tracing::warn!("L1: {e}");
-            ce.bump(0.15, ThreatTags::empty());
+        None => {
+            BUNDLE_DIR_WARNING.call_once(|| {
+                tracing::warn!(
+                    "L1 outside-bundle signal is disabled because bundle_dir is not configured"
+                );
+            });
         }
+    }
+
+    let Ok(metadata) = std::fs::metadata(exe) else {
+        return;
+    };
+    let exe_time = metadata.created().or_else(|_| metadata.modified());
+    let Ok(exe_time) = exe_time else {
+        return;
+    };
+    if now
+        .duration_since(exe_time)
+        .is_ok_and(|age| age <= RECENT_EXE_WINDOW)
+    {
+        scorer.add(config.weights.l1_recent_exe, ThreatTags::empty(), None);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use grabe_events::{EventKind, RawEvent};
-    use grabe_watcher::BinaryEntry;
+    use grabe_events::ClassifiedEvent;
+    use std::path::PathBuf;
 
-    fn make_event(exe: &str) -> RawEvent {
-        let mut e = RawEvent::new(1, 0, 0, 0, EventKind::ProcessSpawn);
-        e.set_exe_path(exe);
-        e
+    fn config() -> Config {
+        Config::default()
     }
 
-    fn allowlist_with_entry(path: &str, sha256: &str) -> Allowlist {
-        let mut a = Allowlist::default();
-        a.binary.push(BinaryEntry { path: path.to_string(), sha256: sha256.to_string() });
-        a
+    fn event(exe: &Path, ppid: u32) -> RawEvent {
+        let mut event = RawEvent::new(1, ppid, 0, 0, EventKind::ProcessSpawn);
+        event.set_exe_path(&exe.to_string_lossy());
+        event
     }
 
-    #[test]
-    fn no_entries_does_nothing() {
-        let list = Allowlist::default(); // empty binary vec
-        let ev = make_event("/opt/tor-browser/Browser/firefox");
-        let mut ce = ClassifiedEvent::new(1, ev.clone());
-        check(&ev, &list, &mut ce);
-        assert_eq!(ce.score, 0.0);
-    }
-
-    #[test]
-    fn unrecognized_exe_is_skipped() {
-        // Entry for "tor" but event exe is "firefox" — L1 stays silent.
-        let list = allowlist_with_entry("tor", "a".repeat(64).as_str());
-        let ev = make_event("/opt/tor-browser/Browser/firefox");
-        let mut ce = ClassifiedEvent::new(1, ev.clone());
-        check(&ev, &list, &mut ce);
-        assert_eq!(ce.score, 0.0);
-    }
-
-    #[test]
-    fn hash_mismatch_bumps_score_and_sets_tag() {
-        // Write a real temp file, then give the allowlist a *wrong* hash.
-        let tmp = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(tmp.path(), b"fake binary content").unwrap();
-
-        let correct_hash = hex::encode(Sha256::digest(b"fake binary content"));
-        let wrong_hash = "00".repeat(32); // 64 hex chars, guaranteed wrong
-
-        let list = allowlist_with_entry(
-            tmp.path().file_name().unwrap().to_str().unwrap(),
-            &wrong_hash,
+    fn score(
+        event: &RawEvent,
+        config: &Config,
+        bundle_dir: Option<PathBuf>,
+        now: SystemTime,
+    ) -> f32 {
+        let mut classified = ClassifiedEvent::new(1, event.clone());
+        let mut scorer = Scorer::new(&mut classified, config);
+        check_at(
+            event,
+            config,
+            &AnalyzerContext { bundle_dir },
+            &mut scorer,
+            now,
         );
-
-        let ev = make_event(tmp.path().to_str().unwrap());
-        let mut ce = ClassifiedEvent::new(1, ev.clone());
-        check(&ev, &list, &mut ce);
-
-        assert!(ce.score >= 0.90, "expected high score, got {}", ce.score);
-        assert!(ce.tags.contains(ThreatTags::INJECTED_CODE));
-        let _ = correct_hash; // silence unused warning
+        classified.score
     }
 
     #[test]
-    fn correct_hash_keeps_zero_score() {
-        let tmp = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(tmp.path(), b"real firefox binary").unwrap();
-        let hash = hex::encode(Sha256::digest(b"real firefox binary"));
+    fn executable_inside_bundle_adds_no_score() {
+        let bundle = tempfile::tempdir().unwrap();
+        let exe = tempfile::NamedTempFile::new_in(bundle.path()).unwrap();
+        let config = config();
+        let now = SystemTime::now() + RECENT_EXE_WINDOW + Duration::from_secs(1);
 
-        let list = allowlist_with_entry(
-            tmp.path().file_name().unwrap().to_str().unwrap(),
-            &hash,
+        assert_eq!(
+            score(
+                &event(exe.path(), 7),
+                &config,
+                Some(bundle.path().to_path_buf()),
+                now,
+            ),
+            0.0
         );
+    }
 
-        let ev = make_event(tmp.path().to_str().unwrap());
-        let mut ce = ClassifiedEvent::new(1, ev.clone());
-        check(&ev, &list, &mut ce);
+    #[test]
+    fn executable_outside_bundle_adds_configured_weight() {
+        let bundle = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let exe = outside.path().join("not-created.exe");
+        let config = config();
 
-        assert_eq!(ce.score, 0.0);
-        assert!(ce.tags.is_empty());
+        assert_eq!(
+            score(
+                &event(&exe, 7),
+                &config,
+                Some(bundle.path().to_path_buf()),
+                SystemTime::now(),
+            ),
+            config.weights.l1_exe_outside_bundle
+        );
+    }
+
+    #[test]
+    fn outside_bundle_grandchild_is_scored() {
+        let bundle = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let exe = outside.path().join("grandchild.exe");
+        let config = config();
+        let mut child_event = event(&exe, 9001);
+        child_event.ppid = 9001;
+
+        assert_eq!(
+            score(
+                &child_event,
+                &config,
+                Some(bundle.path().to_path_buf()),
+                SystemTime::now(),
+            ),
+            config.weights.l1_exe_outside_bundle
+        );
+    }
+
+    #[test]
+    fn recent_executable_adds_configured_weight() {
+        let bundle = tempfile::tempdir().unwrap();
+        let exe = tempfile::NamedTempFile::new_in(bundle.path()).unwrap();
+        let config = config();
+
+        assert_eq!(
+            score(
+                &event(exe.path(), 7),
+                &config,
+                Some(bundle.path().to_path_buf()),
+                SystemTime::now(),
+            ),
+            config.weights.l1_recent_exe
+        );
+    }
+
+    #[test]
+    fn old_executable_adds_no_recent_weight() {
+        let bundle = tempfile::tempdir().unwrap();
+        let exe = tempfile::NamedTempFile::new_in(bundle.path()).unwrap();
+        let config = config();
+        let now = SystemTime::now() + RECENT_EXE_WINDOW + Duration::from_secs(1);
+
+        assert_eq!(
+            score(
+                &event(exe.path(), 7),
+                &config,
+                Some(bundle.path().to_path_buf()),
+                now,
+            ),
+            0.0
+        );
+    }
+
+    #[test]
+    fn unreadable_metadata_adds_no_score_inside_bundle() {
+        let bundle = tempfile::tempdir().unwrap();
+        let exe = bundle.path().join("missing.exe");
+        let config = config();
+
+        assert_eq!(
+            score(
+                &event(&exe, 7),
+                &config,
+                Some(bundle.path().to_path_buf()),
+                SystemTime::now(),
+            ),
+            0.0
+        );
+    }
+
+    #[test]
+    fn missing_bundle_directory_skips_outside_signal() {
+        let outside = tempfile::tempdir().unwrap();
+        let exe = tempfile::NamedTempFile::new_in(outside.path()).unwrap();
+        let config = config();
+        let now = SystemTime::now() + RECENT_EXE_WINDOW + Duration::from_secs(1);
+
+        assert_eq!(score(&event(exe.path(), 7), &config, None, now), 0.0);
     }
 }
-

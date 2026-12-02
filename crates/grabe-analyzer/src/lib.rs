@@ -1,120 +1,66 @@
-//! # grabe-analyzer
-//!
 //! Multi-layer classification pipeline for intercepted [`RawEvent`]s.
 //!
-//! ## Active layers (Phase 1 / v0.1)
-//!
-//! | Layer | What it checks | Implementation |
-//! |-------|---------------|----------------|
-//! | **L1** | Binary path + SHA-256 hash vs allowlist | [`l1`] |
-//! | **L3a** | Regex argument signatures | [`l3a`] |
-//!
-//! ## Stubbed layers (Phase 2+)
-//!
-//! | Layer | Planned implementation |
-//! |-------|----------------------|
-//! | L2    | Call-site memory-map check (`/proc/<pid>/maps`) |
-//! | L3b   | NLP command classifier (`grabe-nlp` ONNX model) |
-//! | L4    | Behavioral-sequencing state machine |
-//! | L5    | Statistical anomaly scoring |
-//!
-//! ## Usage
-//!
-//! ```rust,ignore
-//! use grabe_analyzer::Analyzer;
-//! use grabe_watcher::Allowlist;
-//! use std::sync::Arc;
-//!
-//! let analyzer = Analyzer::new("patterns/signatures.toml").unwrap();
-//! analyzer.set_allowlist(Arc::new(allowlist));
-//!
-//! let classified = analyzer.classify(raw_event);
-//! ```
+//! Scoring is raise-only: active layers add evidence and do not subtract scores
+//! or treat an event as known-good.
 
 pub mod l1;
 pub mod l3a;
+pub mod scorer;
 
-use grabe_events::{ClassifiedEvent, RawEvent, RawEventFlags, ThreatTags};
-use grabe_watcher::Allowlist;
+use grabe_config::Config;
+use grabe_events::{ClassifiedEvent, EventKind, RawEvent, RawEventFlags, ThreatTags};
+use std::path::PathBuf;
 use std::sync::Arc;
 
-/// Top-level error type for the analyzer.
-#[derive(Debug, thiserror::Error)]
-pub enum AnalyzerError {
-    #[error("L3a signatures could not be loaded: {0}")]
-    SignaturesLoad(#[from] l3a::SignaturesError),
-
-    #[error("L1 hash error: {0}")]
-    HashIo(#[from] l1::L1Error),
+/// Context supplied by the process-monitoring integration.
+#[derive(Debug, Clone, Default)]
+pub struct AnalyzerContext {
+    pub bundle_dir: Option<PathBuf>,
 }
 
 /// The stateful classification engine.
-///
-/// Cheap to clone (all shared state is behind `Arc`).
 #[derive(Clone)]
 pub struct Analyzer {
-    /// Current version-pinned (or generic) allowlist, swapped atomically on
-    /// watcher re-attach or hot-reload.
-    allowlist: Arc<Allowlist>,
-
-    /// Compiled L3a regex rules, hot-reloadable.
+    config: Arc<Config>,
+    ctx: AnalyzerContext,
     signatures: Arc<l3a::SignatureSet>,
 }
 
 impl Analyzer {
-    /// Create a new analyzer, loading L3a signatures from `signatures_path`.
-    ///
-    /// Pass `None` to start with an empty signature set (useful in tests).
-    pub fn new(signatures_path: Option<&std::path::Path>) -> Result<Self, AnalyzerError> {
-        let signatures = match signatures_path {
-            Some(p) => Arc::new(l3a::SignatureSet::load(p)?),
-            None => Arc::new(l3a::SignatureSet::empty()),
-        };
-        Ok(Self {
-            allowlist: Arc::new(Allowlist::default()),
-            signatures,
-        })
+    /// Create an analyzer with the supplied configuration and process context.
+    pub fn new(config: Arc<Config>, ctx: AnalyzerContext) -> Self {
+        Self {
+            config,
+            ctx,
+            signatures: Arc::new(l3a::SignatureSet::empty()),
+        }
     }
 
-    /// Replace the active allowlist (called by `grabe-daemon` on watcher events).
-    pub fn set_allowlist(&mut self, list: Arc<Allowlist>) {
-        self.allowlist = list;
-    }
-
-    /// Replace the L3a signature set (called after a hot-reload of `signatures.toml`).
+    /// Replace the L3a signature set after loading or hot-reloading its rules.
     pub fn set_signatures(&mut self, sigs: Arc<l3a::SignatureSet>) {
         self.signatures = sigs;
     }
 
-    /// Classify one event through all active layers.
-    ///
-    /// Returns a [`ClassifiedEvent`] with accumulated score and tags.
-    /// A monotonically increasing `id` must be supplied by the caller (the daemon).
+    /// Classify one event and return its accumulated score and tags.
     pub fn classify(&self, id: u64, event: RawEvent) -> ClassifiedEvent {
-        let mut ce = ClassifiedEvent::new(id, event);
+        let mut classified = ClassifiedEvent::new(id, event);
 
-        if ce
-            .event
-            .flags()
-            .contains(RawEventFlags::CMDLINE_UNAVAILABLE)
-        {
-            ce.tags |= ThreatTags::CMDLINE_UNAVAILABLE;
+        match classified.event.event_kind {
+            EventKind::EventLoss { .. } | EventKind::HookHeartbeat => return classified,
+            EventKind::ProcessSpawn => {}
+            EventKind::FileWrite | EventKind::SocketConnect => return classified,
         }
 
-        // ── L1: binary identity ──────────────────────────────────────────────
-        // Clone the event out of `ce` so we can hold `&ce.event` and `&mut ce`
-        // at the same time without hitting the borrow-checker. The clone is a
-        // stack copy of three fixed-size ArrayStrings — negligible cost.
-        let ev = ce.event.clone();
-        l1::check(&ev, &self.allowlist, &mut ce);
-
-        // ── L3a: argument regex ──────────────────────────────────────────────
-        l3a::check(&ev, &self.signatures, &mut ce);
-
-        // ── L2 / L3b / L4 / L5: stubs (Phase 2+) ───────────────────────────
-        // These will be wired in once grabe-nlp and the memory-map reader exist.
-
-        ce
+        let event = classified.event.clone();
+        {
+            let mut scorer = scorer::Scorer::new(&mut classified, &self.config);
+            if event.flags().contains(RawEventFlags::CMDLINE_UNAVAILABLE) {
+                scorer.add(0.0, ThreatTags::CMDLINE_UNAVAILABLE, None);
+            }
+            l1::check(&event, &self.config, &self.ctx, &mut scorer);
+            l3a::check(&event, &self.signatures, &mut scorer);
+        }
+        classified
     }
 }
 
@@ -123,55 +69,86 @@ mod tests {
     use super::*;
     use grabe_events::EventKind;
 
+    fn analyzer(bundle_dir: Option<PathBuf>) -> Analyzer {
+        Analyzer::new(Arc::new(Config::default()), AnalyzerContext { bundle_dir })
+    }
+
     fn make_event(exe: &str, cmdline: &str) -> RawEvent {
-        let mut e = RawEvent::new(1234, 1, 1000, 0, EventKind::ProcessSpawn);
-        e.set_exe_path(exe);
-        e.set_cmdline(cmdline);
-        e
+        let mut event = RawEvent::new(1234, 1, 1000, 0, EventKind::ProcessSpawn);
+        event.set_exe_path(exe);
+        event.set_cmdline(cmdline);
+        event
     }
 
     #[test]
     fn clean_event_scores_zero() {
-        let a = Analyzer::new(None).unwrap();
-        let ce = a.classify(1, make_event("/opt/tor-browser/Browser/firefox", "firefox"));
-        assert_eq!(ce.score, 0.0);
+        let bundle = tempfile::tempdir().unwrap();
+        let exe = bundle.path().join("not-created.exe");
+        let classified = analyzer(Some(bundle.path().to_path_buf()))
+            .classify(1, make_event(&exe.to_string_lossy(), "firefox"));
+        assert_eq!(classified.score, 0.0);
     }
 
     #[test]
     fn missing_command_line_is_tagged_without_adding_weight() {
-        let a = Analyzer::new(None).unwrap();
-        let mut event = make_event("/opt/tor-browser/Browser/firefox", "");
+        let bundle = tempfile::tempdir().unwrap();
+        let exe = bundle.path().join("not-created.exe");
+        let mut event = make_event(&exe.to_string_lossy(), "");
         event.flags |= RawEventFlags::CMDLINE_UNAVAILABLE.bits();
 
-        let classified = a.classify(1, event);
+        let classified = analyzer(Some(bundle.path().to_path_buf())).classify(1, event);
 
         assert_eq!(classified.score, 0.0);
         assert!(classified.tags.contains(ThreatTags::CMDLINE_UNAVAILABLE));
     }
 
     #[test]
-    fn allowlist_pass_keeps_zero_score() {
-        use grabe_watcher::BinaryEntry;
-        let mut list = Allowlist::default();
-        list.allowed_exe.push("firefox".to_string());
-        list.binary.push(BinaryEntry {
-            path: "firefox".to_string(),
-            sha256: "0".repeat(64), // won't match real hash — L1 score only on mismatch
-        });
+    fn process_spawn_l3a_match_accumulates_and_records_rule_id() {
+        let bundle = tempfile::tempdir().unwrap();
+        let signatures_path = bundle.path().join("signatures.toml");
+        std::fs::write(
+            &signatures_path,
+            "[[rule]]\nid = 'test_rule'\ncategory = 'reverse_shell'\nscore = 0.25\npattern = 'bash'\n",
+        )
+        .unwrap();
+        let signatures = l3a::SignatureSet::load(&signatures_path).unwrap();
+        let mut analyzer = analyzer(Some(bundle.path().to_path_buf()));
+        analyzer.set_signatures(Arc::new(signatures));
 
-        let mut a = Analyzer::new(None).unwrap();
-        a.set_allowlist(Arc::new(list));
-
-        // A truly benign Tor Browser event (no suspicious args).
-        let ce = a.classify(
-            2,
-            make_event(
-                "/opt/tor-browser/Browser/firefox",
-                "firefox -contentproc -childID 1",
-            ),
+        let classified = analyzer.classify(
+            1,
+            make_event(&bundle.path().join("child.exe").to_string_lossy(), "bash"),
         );
-        // Score may be non-zero from L1 (hash mismatch on fake hash) but tags should not include
-        // threat tags from regex since the cmdline is benign.
-        assert!(ce.tags.is_empty() || ce.score < 0.5);
+
+        assert_eq!(classified.score, 0.25);
+        assert!(classified.tags.contains(ThreatTags::REVERSE_SHELL));
+        assert_eq!(classified.matched_rules[0].as_str(), "test_rule");
+    }
+
+    #[test]
+    fn meta_events_are_returned_without_layer_scoring_or_tags() {
+        for kind in [EventKind::EventLoss { count: 3 }, EventKind::HookHeartbeat] {
+            let mut event = RawEvent::new(1, 0, 0, 0, kind);
+            event.set_exe_path("outside.exe");
+            event.flags |= RawEventFlags::CMDLINE_UNAVAILABLE.bits();
+
+            let classified = analyzer(Some(PathBuf::from("bundle"))).classify(1, event);
+
+            assert_eq!(classified.score, 0.0);
+            assert!(classified.tags.is_empty());
+        }
+    }
+
+    #[test]
+    fn file_and_socket_events_do_not_run_process_layers() {
+        for kind in [EventKind::FileWrite, EventKind::SocketConnect] {
+            let mut event = RawEvent::new(1, 0, 0, 0, kind);
+            event.set_exe_path("outside.exe");
+
+            let classified = analyzer(Some(PathBuf::from("bundle"))).classify(1, event);
+
+            assert_eq!(classified.score, 0.0);
+            assert!(classified.tags.is_empty());
+        }
     }
 }

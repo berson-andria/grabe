@@ -1,181 +1,103 @@
 # grabe-analyzer
 
-> **Layer 1 (L1) + Layer 3a (L3a) classification pipeline for intercepted process events.**
+`grabe-analyzer` classifies intercepted events with a denylist-oriented,
+raise-only scoring pipeline. Detection layers add evidence; no layer subtracts
+score or marks an event as known-good. The accumulated score is clamped to
+`0.0..=1.0`, and routing bands come from `grabe-config`.
 
----
+## Event routing
 
-## Overview
+| Layer | ProcessSpawn | FileWrite | SocketConnect | Status |
+|-------|:-----------:|:---------:|:-------------:|--------|
+| L0 — known threats | — | — | — | Stub: threat-list loading, hash/IOC matching, and structural rules are not implemented |
+| L1 — provenance | Yes | — | — | Active |
+| L2 — call origin | — | — | — | Stub |
+| L3a — argument signatures | Yes | — | — | Active |
+| L3b — command intent | — | — | — | Stub |
+| L4 — known-bad sequencing | — | — | — | Stub |
+| L5 — anomaly scoring | — | — | — | Stub |
 
-`grabe-analyzer` is the classification heart of grabe.  It receives a [`RawEvent`] from
-the interceptor crate, runs it through each active detection layer in sequence, and
-returns a [`ClassifiedEvent`] with an accumulated threat score (0.0 → 1.0) and a set of
-[`ThreatTags`].
+`EventLoss` and `HookHeartbeat` are meta-events and are returned unscored without
+running layers. `FileWrite` and `SocketConnect` currently have no active layers
+and are returned unscored.
 
-The score is used by `grabe-policy` to route the event:
+## Active layers
 
-| Score range | Action |
-|-------------|--------|
-| < 0.2       | Allow (fast path) |
-| 0.2 – 0.8   | Detonate (send to sandbox — Phase 3+) |
-| > 0.8       | Alert (or Block if `--block-mode` is on) |
+### L1 — executable provenance
 
----
+L1 adds the configured `weights.l1_exe_outside_bundle` when a monitored-tree
+`ProcessSpawn` executable is outside `AnalyzerContext.bundle_dir`. It also adds
+`weights.l1_recent_exe` when the executable's creation time (when supported) or
+modification time is within the current 10-minute window. Unreadable metadata
+adds no score. The window is a named implementation constant intended to move
+to configuration later.
 
-## Active layers (v0.1 / Phase 1)
+The outside-bundle signal relies on the interceptor forwarding only events from
+the monitored tree (browser, descendants, Tor daemon, and pluggable transports).
+The interceptor's debug “forward everything” mode violates this precondition;
+L1 must not be trusted in that mode. If `bundle_dir` is absent, L1 skips the
+outside-bundle signal and emits a warning once. Recent-executable scoring still
+works independently.
 
-### L1 — Binary Identity (`src/l1.rs`)
+### L3a — argument signatures
 
-Hashes the spawned executable on disk with **SHA-256** and compares it against the
-version-pinned allowlist loaded by `grabe-watcher`.
+L3a matches each process command line against the existing
+[`patterns/signatures.toml`](../../patterns/signatures.toml) schema. Each matching
+rule's score and tag are passed to `Scorer`; its `id` is recorded in
+`ClassifiedEvent.matched_rules`. All matching rules fire. Rules can be loaded
+with `SignatureSet::load` and installed or hot-reloaded with
+`Analyzer::set_signatures`.
 
-| Situation | Score Δ | Tags added |
-|-----------|---------|-----------|
-| Hash matches allowlist entry | 0.0 | — |
-| Hash **mismatches** allowlist entry | +0.90 | `INJECTED_CODE` |
-| Binary not in allowlist (no entry) | 0.0 | — (not L1's concern) |
-| Generic allowlist (no `[[binary]]` entries) | 0.0 | — (skipped) |
-| File unreadable at hashing time | +0.15 | — |
+The `CMDLINE_UNAVAILABLE` event flag adds the corresponding tag with a score
+delta of zero.
 
-> [!IMPORTANT]
-> L1 only fires when the allowlist contains `[[binary]]` entries with known SHA-256
-> hashes. The `generic.toml` fallback has **no entries** (hashes differ per version/arch),
-> so L1 is effectively skipped under the generic list.  This is intentional — better to
-> miss the check than to generate constant false-positives.
+## Scoring and routing
 
-**Bypass scenario L1 catches:**
-> An attacker renames their malicious binary `tor-browser-crash-reporter` to pass a
-> name-only check. The hash of the file doesn't match the hash in the allowlist →
-> `INJECTED_CODE` (+0.90).
+`Scorer::add` ignores negative and NaN deltas, combines accepted deltas using
+`weights.combine` (`sum` or `noisy_or`), clamps the result at `1.0`, ORs tags,
+and appends a rule ID when there is room in the event's fixed-capacity list.
+Excess IDs are dropped safely; `ClassifiedEvent` has no truncation flag.
+`Scorer::critical_hit` sets the score to `1.0` and returns a stop signal.
 
----
+Routing comparisons use `grabe_events::score_band_with_thresholds` with
+thresholds converted from `Config.routing`. Analyzer code does not embed score
+bands or routing thresholds.
 
-### L3a — Argument Regex Signatures (`src/l3a.rs`)
+## Not implemented yet
 
-Loads a set of Rust regular expressions from [`patterns/signatures.toml`](../../../patterns/signatures.toml)
-(at workspace root) and matches them case-insensitively against `RawEvent.cmdline`.
+- **Threat-list loader / L0:** threat hashes, IOCs, and structural rules.
+- **L2:** memory-map or call-origin checks.
+- **L3b:** NLP command-intent classification.
+- **L4:** known-bad sequencing.
+- **L5:** learned anomaly scoring.
+- Active scoring for `FileWrite` and `SocketConnect`.
+- Configuration of L1's 10-minute recent-executable window.
 
-**All matching rules fire** (no early exit). Scores accumulate and are clamped to 1.0
-by [`ClassifiedEvent::bump`].
+## API
 
-#### Rule categories and their `ThreatTags`
+```rust,ignore
+use grabe_analyzer::{Analyzer, AnalyzerContext};
+use grabe_config::Config;
+use std::{path::PathBuf, sync::Arc};
 
-| `category` in TOML | Rust `ThreatTags` variant | What it covers |
-|--------------------|--------------------------|----------------|
-| `reverse_shell`    | `REVERSE_SHELL`          | Outbound interactive shells (`bash /dev/tcp`, netcat, Python socket) |
-| `data_exfil`       | `DATA_EXFIL`             | Credential/file reads piped to curl/wget/nc |
-| `download_exec`    | `DOWNLOAD_EXEC`          | `curl URL \| sh`, `wget` → `chmod +x` → exec |
-| `persistence`      | `PERSISTENCE`            | crontab, systemd units, registry Run keys |
-| `recon`            | `RECON`                  | `id`, `uname -a`, `/etc/passwd` reads, SUID search |
-| `obfuscated`       | `OBFUSCATED`             | base64 eval, PowerShell `-EncodedCommand`, hex escapes |
-| `priv_esc`         | `PRIV_ESC`               | `sudo bash`, SUID chmod, pkexec, Windows runas |
-
-> [!NOTE]
-> L3a is **deterministic** for known patterns (~55% of the argument space per the design
-> doc). Obfuscated variants that evade regex are caught by L3b (NLP) in Phase 2.
-
-#### Hot-reload
-
-`grabe-daemon` watches `patterns/signatures.toml` via `notify`. When the file changes,
-it calls `SignatureSet::load()` and replaces the `Arc` inside `Analyzer` via
-`set_signatures()`. In-flight events finish with the old rule set; subsequent events use
-the new one. **No daemon restart required.**
-
----
-
-## Stubbed layers (Phase 2 and beyond)
-
-These layers are intentionally left as `// TODO` in `lib.rs` so the call site in
-`Analyzer::classify()` documents the future pipeline shape:
-
-| Layer | Phase | What it will do |
-|-------|-------|-----------------|
-| **L2** | 3 | Read `/proc/<pid>/maps` (Linux) or `VirtualQueryEx` (Windows); flag syscalls from anonymous/writable memory regions as `INJECTED_CODE` |
-| **L3b** | 2 | Call `grabe-nlp` (CodeBERT ONNX model) on `cmdline`; adds NLP confidence × weight to score |
-| **L4** | 2 | Behavioral-sequencing state machine: flag spawns that arrive in an unexpected Tor Browser lifecycle state |
-| **L5** | 5 | Exponential-moving-average anomaly detector: flag events that deviate > 3σ from the documented process baseline |
-
----
-
-## File layout
-
-```
-crates/grabe-analyzer/
-├── Cargo.toml
-├── src/
-│   ├── lib.rs      ← Analyzer struct, classify(), layer wiring
-│   ├── l1.rs       ← Binary hash identity check
-│   └── l3a.rs      ← Argument regex signature matching
-└── ANALYZER.md     ← This file
-
-patterns/
-└── signatures.toml ← L3a rule definitions (workspace root)
+let mut analyzer = Analyzer::new(
+    Arc::new(Config::default()),
+    AnalyzerContext { bundle_dir: Some(PathBuf::from("/opt/browser")) },
+);
+let signatures = grabe_analyzer::l3a::SignatureSet::load(
+    std::path::Path::new("patterns/signatures.toml"),
+)?;
+analyzer.set_signatures(Arc::new(signatures));
 ```
 
----
+`Analyzer::new` starts with an empty L3a signature set. Applications are
+responsible for loading the current signature file and replacing the set when
+it changes.
 
-## Usage from `grabe-daemon`
+## Tests
 
-```rust
-use grabe_analyzer::Analyzer;
-use std::sync::Arc;
-use std::path::Path;
+Run the analyzer tests from the workspace root:
 
-// On daemon startup:
-let mut analyzer = Analyzer::new(Some(Path::new("patterns/signatures.toml")))?;
-
-// ProcessAttached carries process and bundle metadata plus sanitized version
-// context; it does not provide version-keyed analyzer configuration.
-
-// On each RawEvent from the interceptor:
-let classified = analyzer.classify(next_event_id(), raw_event);
-
-// Pass to policy engine:
-policy.decide(&classified);
-```
-
----
-
-## Modifying the signature rules
-
-Edit [`patterns/signatures.toml`](../../../patterns/signatures.toml).  The daemon
-hot-reloads the file automatically.  Each rule follows this schema:
-
-```toml
-[[rule]]
-id          = "unique_snake_case_id"      # used in logs and grabe-allow overrides
-category    = "reverse_shell"             # see category table above
-score       = 0.85                        # 0.0–1.0; added to event score on match
-pattern     = 'bash\s+-i\s*>&\s*/dev/tcp/' # Rust regex, case-insensitive
-description = "Human-readable note"
-```
-
-> [!TIP]
-> - Scores for high-certainty patterns: **0.70 – 0.90**
-> - Scores for ambiguous / recon signals: **0.20 – 0.40** (the temporal correlator
->   accumulates these across events, so individual scores can be low)
-> - Test your regex locally: `echo 'your command' | grep -P 'your pattern'` or use
->   the Rust `regex` crate playground at <https://regex101.com/?flavor=rust>.
-
-> [!CAUTION]
-> Avoid broad patterns that match common benign commands (`ls`, `cp`, `mv`).
-> A false-positive that blocks a Tor Browser utility crashes the browser.
-> Always add a matching test to `l3a.rs` before deploying a new rule.
-
----
-
-## Running the tests
-
-```bash
-# From workspace root:
+```sh
 cargo test -p grabe-analyzer
-
-# With output:
-cargo test -p grabe-analyzer -- --nocapture
 ```
-
-The test suite covers:
-- L1: hash match / mismatch / unreadable file / no allowlist entries
-- L3a: individual rule matches, benign non-match, multi-rule score accumulation,
-  case-insensitivity, PowerShell detection
-- `Analyzer::classify()` integration: clean event, allowlist pass-through
-

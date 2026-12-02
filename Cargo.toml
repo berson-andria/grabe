@@ -102,6 +102,7 @@ tauri-plugin-notification = { version = "2" }
 
 # Internal crates
 grabe-events            = { path = "crates/grabe-events" }
+grabe-config            = { path = "crates/grabe-config" }
 grabe-watcher           = { path = "crates/grabe-watcher" }
 grabe-analyzer          = { path = "crates/grabe-analyzer" }
 grabe-policy            = { path = "crates/grabe-policy" }
