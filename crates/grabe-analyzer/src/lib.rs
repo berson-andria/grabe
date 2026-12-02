@@ -34,7 +34,7 @@
 pub mod l1;
 pub mod l3a;
 
-use grabe_events::{ClassifiedEvent, RawEvent};
+use grabe_events::{ClassifiedEvent, RawEvent, RawEventFlags, ThreatTags};
 use grabe_watcher::Allowlist;
 use std::sync::Arc;
 
@@ -70,7 +70,10 @@ impl Analyzer {
             Some(p) => Arc::new(l3a::SignatureSet::load(p)?),
             None => Arc::new(l3a::SignatureSet::empty()),
         };
-        Ok(Self { allowlist: Arc::new(Allowlist::default()), signatures })
+        Ok(Self {
+            allowlist: Arc::new(Allowlist::default()),
+            signatures,
+        })
     }
 
     /// Replace the active allowlist (called by `grabe-daemon` on watcher events).
@@ -89,6 +92,14 @@ impl Analyzer {
     /// A monotonically increasing `id` must be supplied by the caller (the daemon).
     pub fn classify(&self, id: u64, event: RawEvent) -> ClassifiedEvent {
         let mut ce = ClassifiedEvent::new(id, event);
+
+        if ce
+            .event
+            .flags()
+            .contains(RawEventFlags::CMDLINE_UNAVAILABLE)
+        {
+            ce.tags |= ThreatTags::CMDLINE_UNAVAILABLE;
+        }
 
         // ── L1: binary identity ──────────────────────────────────────────────
         // Clone the event out of `ce` so we can hold `&ce.event` and `&mut ce`
@@ -127,6 +138,18 @@ mod tests {
     }
 
     #[test]
+    fn missing_command_line_is_tagged_without_adding_weight() {
+        let a = Analyzer::new(None).unwrap();
+        let mut event = make_event("/opt/tor-browser/Browser/firefox", "");
+        event.flags |= RawEventFlags::CMDLINE_UNAVAILABLE.bits();
+
+        let classified = a.classify(1, event);
+
+        assert_eq!(classified.score, 0.0);
+        assert!(classified.tags.contains(ThreatTags::CMDLINE_UNAVAILABLE));
+    }
+
+    #[test]
     fn allowlist_pass_keeps_zero_score() {
         use grabe_watcher::BinaryEntry;
         let mut list = Allowlist::default();
@@ -140,7 +163,13 @@ mod tests {
         a.set_allowlist(Arc::new(list));
 
         // A truly benign Tor Browser event (no suspicious args).
-        let ce = a.classify(2, make_event("/opt/tor-browser/Browser/firefox", "firefox -contentproc -childID 1"));
+        let ce = a.classify(
+            2,
+            make_event(
+                "/opt/tor-browser/Browser/firefox",
+                "firefox -contentproc -childID 1",
+            ),
+        );
         // Score may be non-zero from L1 (hash mismatch on fake hash) but tags should not include
         // threat tags from regex since the cmdline is benign.
         assert!(ce.tags.is_empty() || ce.score < 0.5);
