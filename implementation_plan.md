@@ -249,8 +249,8 @@ nothing is keyed on it and no lists are loaded per version.
 - [x] Read the version from `application.ini` (sanitized before any use)
 - [x] Emit `ProcessAttached { pid, exe, bundle_dir, version, parsed_version }` and `ProcessExited { pid }`
 - [x] Re-attach after a restart; guard against PID reuse (compare process start time)
-- [ ] **v2 removal:** delete `allowlist.rs`, `AllowlistSource`, the `allowlists/` directory and the `allowlist` / `allowlist_source` fields of `ProcessAttached`; drop the `toml` dependency if nothing else uses it
-- [ ] Update `scanner.rs` to the `sysinfo` version pinned in the workspace (the process-refresh API changed after 0.30 — follow docs.rs)
+- [x] **v2 removal:** remove version-keyed known-good configuration and its dependency from `grabe-watcher`
+- [x] Update `scanner.rs` to the `sysinfo` version pinned in the workspace (the process-refresh API changed after 0.30 — follow docs.rs)
 - [ ] Verify discovery against a real Windows Tor Browser install (assumed layout `Browser\firefox.exe` + `Browser\application.ini` — confirm, and confirm which `Version=` value `application.ini` holds)
 
 **Done when:** `cargo test -p grabe-watcher` passes on Windows and Linux, and with Tor

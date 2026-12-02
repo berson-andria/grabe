@@ -1,20 +1,16 @@
-//! Run: cargo run -p grabe-watcher --example watch -- [allowlist_dir]
+//! Run: cargo run -p grabe-watcher --example watch
 use grabe_watcher::{spawn, WatcherConfig, WatcherEvent};
 
 #[tokio::main]
 async fn main() {
-    let mut cfg = WatcherConfig::default();
-    if let Some(dir) = std::env::args().nth(1) {
-        cfg.allowlist_dir = dir.into();
-    }
-    println!("grabe-watcher started; allowlists = {}", cfg.allowlist_dir.display());
-    let (mut rx, stop, handle) = spawn(cfg);
+    println!("grabe-watcher started");
+    let (mut rx, stop, handle) = spawn(WatcherConfig::default());
     loop {
         tokio::select! {
             ev = rx.recv() => match ev {
                 Some(WatcherEvent::ProcessAttached(a)) => println!(
-                    "ATTACHED pid={} version={:?} allowlist={:?} bundle={}",
-                    a.pid, a.version, a.allowlist_source, a.bundle_dir.display()),
+                    "ATTACHED pid={} version={:?} bundle={}",
+                    a.pid, a.version, a.bundle_dir.display()),
                 Some(WatcherEvent::ProcessExited { pid }) => println!("EXITED  pid={pid}"),
                 None => break,
             },

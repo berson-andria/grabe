@@ -23,7 +23,7 @@ grabe-daemon -> grabe-logger (JSONL files) --tail--> grabe-ui --spawn--> `grabe 
 | grabe-logger (`LogEntry`)   | Replace `LogLine` in `src/alert.rs` with it; sync `default_log_dir()` with the logger's default |
 | grabe-cli (`grabe allow`)   | Name the bin `grabe` (`[[bin]] name = "grabe"`); `resolve_cli()` in `src/main.rs` finds it |
 | grabe-daemon IPC socket     | Replace the log tail with a socket/named-pipe stream (add `tokio`); keeps `ingest()` as is |
-| grabe-watcher events (via daemon) | Add "Tor Browser attached/not running/generic allowlist" to the tray status (`status_from`) |
+| grabe-watcher events (via daemon) | Add "Tor Browser attached/not running/version context" to the tray status (`status_from`) |
 | grabe-cli `block-mode`      | Add a tray menu toggle that shells out to `grabe block-mode on/off` |
 | grabe-policy                | Show which rule fired in the card (add a field to `Alert`) |
 

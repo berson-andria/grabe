@@ -7,10 +7,7 @@ description = "Tor Browser process discovery + version detection (G1, G7)"
 [dependencies]
 grabe-events = { path = "../grabe-events" }
 semver = "1"
-serde = { version = "1", features = ["derive"] }
-sysinfo = "0.30"
-thiserror = "1"
-toml = "0.8"
+sysinfo = { workspace = true }
 tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
 tracing = "0.1"
 

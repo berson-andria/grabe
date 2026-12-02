@@ -123,8 +123,8 @@ use std::path::Path;
 // On daemon startup:
 let mut analyzer = Analyzer::new(Some(Path::new("patterns/signatures.toml")))?;
 
-// When grabe-watcher emits ProcessAttached { allowlist, .. }:
-analyzer.set_allowlist(allowlist); // Arc<Allowlist>
+// ProcessAttached carries process and bundle metadata plus sanitized version
+// context; it does not provide version-keyed analyzer configuration.
 
 // On each RawEvent from the interceptor:
 let classified = analyzer.classify(next_event_id(), raw_event);
