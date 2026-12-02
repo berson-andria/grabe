@@ -1900,6 +1900,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "grabe-config"
+version = "0.1.0"
+
+[[package]]
 name = "grabe-correlator"
 version = "0.1.0"
 dependencies = [
@@ -2014,6 +2018,10 @@ dependencies = [
  "toml 0.9.12+spec-1.1.0",
  "tracing",
 ]
+
+[[package]]
+name = "grabe-replay"
+version = "0.1.0"
 
 [[package]]
 name = "grabe-sandbox"

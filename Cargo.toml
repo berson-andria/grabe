@@ -23,7 +23,7 @@ members = [
     "crates/grabe-cli",
     "crates/grabe-interceptor-linux",
     "crates/grabe-interceptor-win",
-    "crates/grabe-ui",
+    "crates/grabe-ui", "crates/grabe-config", "crates/grabe-replay",
 ]
 # Optional: what a plain `cargo build` / `cargo check` (without --workspace) builds.
 default-members = [

@@ -6,6 +6,13 @@
 > *allowlist* (known-good). v2 replaces it with a **known-threat list (denylist)**:
 > nothing is trusted for looking normal, and every layer can only *add* suspicion.
 > The summary of what changed is in §13; the points still open for debate are in §12.
+>
+> **Revision v3 — consistency and gap fixes.** v3 removes the places where the v2 text
+> still contradicted its own rules (a clean sandbox result no longer lowers a score; routing
+> bands are exact; scoring is clamped) and adds the missing design pieces: an enforcement-point
+> decision (§4.1.1), script-content inspection (§4.1.2c), process-tree tracking, visibility-loss
+> handling and failure modes (§4.1.9), a replay/evaluation harness (§4.1.10), a `config.toml`
+> schema (§4.1.11) and a stronger audit log (§4.1.7). Summary in §13; new open decisions D7–D13 in §12.
 
 ---
 
@@ -45,6 +52,7 @@ and blocking or alerting in real time.
 | P0 | Block confirmed-malicious commands before they touch the OS |
 | P1 | Surface alerts to the user with enough context to understand the threat |
 | P1 | Keep a tamper-resistant audit log of every intercepted event |
+| P1 | **Never lose visibility silently** — dropped events, a detached hook or a missing model are themselves alerts (§4.1.9) |
 | P2 | Provide a rule engine so power users can add custom deny rules and exact, expiring suppressions |
 | P2 | Stay lightweight enough not to degrade browsing UX |
 | P3 | Be portable across Linux, Windows (and optionally macOS) |
@@ -127,7 +135,7 @@ are neither clearly clean (no evidence of badness) nor clearly bad.
 │                                          └──────────┬──────────┘        │
 │                                         clean ──────┤──── dirty         │
 │                                           │                │            │
-│                                         ALLOW           BLOCK+ALERT     │
+│                                         UNRESOLVED      BLOCK+ALERT     │
 │                                                                          │
 │  ┌────────────────────────────────────┐  ┌──────────────────────────┐   │
 │  │  Audit Logger (append-only store)  │  │       Alert UI           │   │
@@ -135,6 +143,17 @@ are neither clearly clean (no evidence of badness) nor clearly bad.
 └──────────────────────────────────────────────────────────────────────────┘
 ```
 
+> [!IMPORTANT]
+> **Routing bands (exact).** `score < 0.2` → Allow · `0.2 ≤ score ≤ 0.8` → Detonate ·
+> `score > 0.8` → Alert · a `critical` hit (score 1.0) → Alert, no detonation. Scores are
+> rounded to 3 decimals before comparison.
+>
+> **A sandbox verdict can only raise suspicion.** `dirty` adds to the score and goes to
+> Alert. `clean`, `timeout` and `error` add nothing (a timeout adds a small `sandbox_timeout`
+> weight) and the event stays **unresolved**: it is logged and raised as a *low* alert,
+> never downgraded to Allow. "The sandbox saw nothing" is not evidence of safety — the jail has
+> no network, no dropped files and a different clock, so a staged payload can look clean (§4.1.5).
+> Only an exact, expiring user suppression can turn an unresolved event into Allow (§4.1.4).
 ### 4.1 Components
 
 #### 4.1.1 Interceptor
@@ -151,6 +170,28 @@ Events captured:
 - Shell invocations (`/bin/sh -c`, `cmd.exe /c`, PowerShell)
 - Network socket creation (secondary line of defense)
 - File writes to sensitive paths
+**Enforcement point — what the interceptor can actually do.** *Observing* a call and
+*holding or denying* it are different capabilities, and the design must not promise the second
+where only the first exists:
+
+| Mechanism | Observe | Hold / deny the call | Notes |
+|-----------|:-------:|:--------------------:|-------|
+| eBPF tracepoint / kprobe, ETW | ✓ | **✗** | Event arrives while or after the call proceeds. Cannot wait 500 ms for a sandbox |
+| seccomp user-notify (Linux) | ✓ | ✓ | Supervisor answers per call; requires grabe to launch the browser (or install the filter) |
+| BPF-LSM (`bprm_check_security`) | ✓ | ✓ (in-kernel only) | Kernel ≥ 5.7 with `CONFIG_BPF_LSM`; the verdict must come from a map (e.g. denied hashes/paths), not from userspace analysis |
+| `ptrace` | ✓ | ✓ | Slow; one tracer per process; conflicts with browser anti-debug |
+| In-process hook (Detours) | ✓ | ✓ | Injects code into the browser — a new attack surface and a Tor Browser compatibility risk. Avoid |
+
+Consequences: **v1 (log + alert) is observe-only**, so "detonation" in v1 is post-hoc analysis
+of a replayed copy — the original command has already run. Gating (`--block-mode`) is only
+possible for fast in-kernel denies (L0 hash/path rules via BPF-LSM) or by launching the
+browser under seccomp user-notify. See §12 D7 and D8.
+
+**Process-tree scope.** The monitored set is *the browser, the Tor daemon and the pluggable
+transports*, tracked by **cgroup or session id plus the parent chain** — not by PID alone. A
+child that double-forks or whose parent exits is reparented to init and would silently leave a
+PID tree; cgroup/session membership keeps it in scope. Events from the Tor daemon and transports
+run through the same layers (inside the bundle, L1 adds nothing).
 
 #### 4.1.2 Analyzer
 Receives raw event structs from the Interceptor and classifies them.
@@ -178,6 +219,14 @@ Tor Browser version**):
    "known good" short-circuit.
 4. The Analyzer output is always the **true** score. User suppressions are applied later,
    by the Policy Engine, and are recorded next to the true score.
+5. **Combination and cap.** Contributions are combined by `combine` in `config.toml` (default:
+   sum) and the score is **clamped to 1.0**. The combining rule is an open decision (§12 D10).
+6. **Every L0 rule has a `severity`** (`critical | high | medium`). `critical` short-circuits
+   and cannot be suppressed; for structural rules `high`/`medium` are metadata and the rule's
+   `weight` is what is added. Hashes and IOCs map severity to a score (see the implementation plan).
+7. **Missing capability is a signal, not silence.** If a layer cannot run (NLP model absent,
+   memory map unreadable, events lost) the event gets a tag (`NLP_UNAVAILABLE`, `EVENT_LOSS`, …)
+   and a small configured weight; it is never treated as "clean" (§4.1.9).
 
 **Classification pipeline — 6 layers + NLP:**
 
@@ -296,6 +345,9 @@ command string, regardless of encoding, aliasing, or obfuscation.
 | `OBFUSCATED` | `eval $(echo 'Y3VybC...' \| base64 -d)` |
 | `PRIV_ESC` | `sudo -l; find / -perm -4000 -type f` |
 | `BENIGN` | Normal Tor Browser crash reporter invocation |
+> `BENIGN` is a *training label only*. It contributes exactly **0** and never lowers a score
+> — otherwise the classifier becomes an allowlist an attacker can imitate. Training data must
+> include attacker commands styled as Tor/Firefox helper invocations (see the implementation plan, Part 3).
 
 **Second role — reading sandbox behavior reports as narrative:**
 After the Sandbox Detonation Engine runs a command and the Behavioral Observer produces
@@ -310,6 +362,21 @@ Classification: DATA_EXFIL (0.98) → BLOCK
 
 ---
 
+#### 4.1.2c Script-content inspection *(closes the "command line only" blind spot)*
+
+L3a/L3b read the **command line**. `sh /tmp/x`, `python helper.py` or `./a.out` reveal almost
+nothing there, and the Correlator's "read the file content" step had no owner. v3 gives it one:
+
+- **Trigger:** a `ProcessSpawn` whose target is an interpreter running a script file, or
+  any executable written by the monitored tree within the Correlator window.
+- **Read:** a bounded read (default ≤ 64 KiB) of that file, taken from the exec'd path or the
+  open file descriptor (not by re-resolving the path later — avoids a swap race).
+- **Judge:** the text is passed to L3a and L3b as an additional input and tagged
+  `source = "script"`. It is data, never instructions, and never passed to a shell.
+- **Limits:** binary files are hashed (L0) not read; oversize files are recorded as
+  `CONTENT_TRUNCATED` and add a small weight.
+
+---
 #### 4.1.3 Temporal Correlator *(addresses fragmentation & slow-and-low attacks)*
 
 > [!IMPORTANT]
@@ -366,8 +433,11 @@ Applies the final decision: `ALLOW`, `DETONATE`, `ALERT`, or (opt-in) `BLOCK`.
 > `ALLOW` means "no evidence of badness was found", **not** "trusted". Every event is
 > still written to the audit log.
 
-- Configurable via TOML rule files; default routing: score < 0.2 → Allow,
-  0.2–0.8 → Detonate (sandbox), > 0.8 → Alert (Block only with `--block-mode`)
+- Configurable via TOML rule files; default routing (exact bands in §4): `score < 0.2` → Allow,
+  `0.2 ≤ score ≤ 0.8` → Detonate (sandbox), `score > 0.8` → Alert (Block only with `--block-mode`).
+  Thresholds live in `config.toml` `[routing]`
+- **Post-detonation decisions:** `dirty` → Alert; `clean` / `timeout` / `error` → **Alert (low),
+  tagged `UNRESOLVED`** — never Allow. The audit record keeps the pre-detonation score and the verdict
 - Custom deny rules: regex on command lines, env vars, working directory
 - **Suppressions** (the false-positive feedback loop, replaces the v1 "allow" rules):
   an exact match on (executable path, command-line hash, parent executable) with an
@@ -397,6 +467,18 @@ What the jail isolates:
 The jail deliberately resembles the real system as closely as possible (same hostname,
 same username, real-looking filesystem) to make VM-evasion harder.
 
+**Fidelity limits and verdict semantics (v3).**
+
+| Limit | Consequence | Handling |
+|-------|-------------|----------|
+| No network in the jail | A staged payload cannot fetch stage 2 and looks clean | `clean` ≠ safe; stays `UNRESOLVED` |
+| Dropped files / environment differ from the real run | The replay may take a different path | Mount the Correlator's recent-write set into the jail where possible |
+| 2 s time limit | Sleep-then-act payloads time out | `timeout` adds `sandbox_timeout` weight and tag `SANDBOX_TIMEOUT` |
+| Observe-only interceptor (v1) | The real command already ran | Detonation is post-hoc forensics in v1, a gate only where §4.1.1 allows |
+| Gray-zone volume unknown without an allowlist | Sandbox cost could spike | Rate-limit detonations (`max_detonations_per_min`); measure with the replay harness (§4.1.10) |
+
+Verdicts: `dirty` · `clean` · `timeout` · `error`. Only `dirty` can raise the decision to Alert
+on its own; the others never lower it.
 #### 4.1.6 Behavioral Observer
 
 Watches what the sandboxed command *actually does* and produces a behavior report,
@@ -420,19 +502,69 @@ which is then read by the NLP classifier for semantic classification.
 #### 4.1.7 Audit Logger
 Writes every intercepted event to an append-only log:
 - Structured JSON events
-- Signed with HMAC to detect tampering
+- Signed with HMAC-SHA256, **hash-chained** (each entry's HMAC covers the previous entry's), so
+  deleting or reordering lines is detectable
+- **Key:** 32 random bytes generated at install, readable only by the logger's identity. It is
+  **never derived from the machine id** or any other world-readable value (that would let anyone
+  forge entries and void the tamper-evidence)
+- **Privacy:** command lines and paths from a dark-web session are sensitive and the log is a
+  forensic trail on disk. Files are mode `0600` owned by `grabe`; default retention 30 days;
+  optional encryption at rest (Phase 4); onion hostnames/URLs can be redacted in *displayed*
+  output; no remote telemetry
+- Records `EventLoss`, `DaemonRestarted`, `ThreatListLoaded/Rejected` and `HookHeartbeatLost` entries
+- Out of scope: an attacker who already has root can still wipe the log — the chain makes that
+  visible only if an off-box or later-verified anchor exists (§12 D11)
 - Rotation with configurable size/time limits
 
 #### 4.1.8 Alert UI
 - System tray notification on block/alert
 - Optional CLI dashboard (`grabe status`)
 - Optional web dashboard (localhost-only)
+#### 4.1.9 Visibility & failure modes
+
+A monitor that fails silently is worse than none. Principle: **fail-open for enforcement
+(v1 never blocks anyway), fail-loud for visibility.**
+
+| Failure | Detection | Behavior |
+|---------|-----------|----------|
+| Ring-buffer overflow / dropped events | Drop counter from the eBPF map | Log `EventLoss`; tag `EVENT_LOSS` on following events of the tree for one window; Correlator marks open chains *incomplete* (not clean). A burst of drops is treated as a possible **flood-to-evade** and raises an alert |
+| eBPF program detached / ETW session stopped | Kernel-side heartbeat counter | No heartbeat for 5 s → red tray + alert + log `HookHeartbeatLost` |
+| Daemon killed | Watchdog (G5) | Respawn; log `DaemonRestarted` with the gap; the kernel program keeps running |
+| NLP model missing or corrupt | Load check at start and on reload | L3b adds 0 with tag `NLP_UNAVAILABLE`; tray yellow; never silent |
+| Threat list invalid on reload | Loader validation | Keep the previous set; log `ThreatListRejected` |
+| Log write fails / disk full | Write error | Alert; keep an in-memory ring; do not stop monitoring |
+| Block-mode and the hook is lost | As above | Fail-open for blocking, loud alert. Fail-closed lockdown is an open question (§12 D9) |
+
+#### 4.1.10 Evaluation & replay harness
+
+Every weight and threshold in these documents is an **initial guess**. The harness is what
+turns guesses into numbers; without it Phase 1 tuning has nothing to run on.
+
+- **Recorder:** captures `RawEvent` streams from real benign Tor Browser sessions (opt-in,
+  local only, redactable) into JSONL.
+- **Replay:** feeds a recorded or fixture stream through Analyzer + Policy with a chosen
+  `threats/` and `config.toml`, offline and deterministic.
+- **Reports:** score histogram, **gray-zone rate**, per-rule hit counts, list of benign events
+  that scored ≥ 0.2 (false-positive candidates), and the **miss rate** on exploit corpora.
+- **Corpora:** (1) recorded benign sessions, (2) known exploit payload fixtures, (3) a
+  **held-out set of novel payloads** that match no rule or hash — the direct measure of risk #13.
+- **Release gate:** weights, thresholds and rules change only with a replay report attached.
+
+#### 4.1.11 Configuration (`config.toml`)
+
+One schema, owned by a shared `grabe-config` crate (implementation plan). Sections: `[routing]`
+(band thresholds, lockdown thresholds), `[weights]` (severity scores, L1/L2/L3b weights,
+`sandbox_timeout`, `event_loss`, `combine`), `[correlator]` (windows, per-tree event cap),
+`[sandbox]` (timeout, detonation rate limit), `[logger]` (rotation, retention). Unknown keys are
+rejected; thresholds are validated (`allow_below < detonate_up_to`).
 
 ---
 
 ## 5. Data Flow
+> A `clean` / `timeout` / `error` verdict would end differently: the score is unchanged, the
+> decision is **Alert (low), `UNRESOLVED`** — not Allow (§4 routing note).
 
-```
+```mermaid
 sequenceDiagram
     participant B as Tor Browser
     participant I as Interceptor (grabe)
@@ -440,21 +572,26 @@ sequenceDiagram
     participant T as Temporal Correlator
     participant S as Sandbox + Observer
     participant P as Policy Engine
+    participant L as Audit Logger
+    participant U as Alert UI
     participant OS as Host OS
 
     B->>I: execve("/bin/sh", ["-c", "eval $(base64 -d ...)"])
-    I->>A: RawEvent { pid, ppid, cmdline, env, cwd }
-    A->>A: L0 structural rule (browser spawned a shell); L3a regex misses obfuscation
-    A->>A: L3b NLP: OBFUSCATED + REVERSE_SHELL (0.85)
-    A->>T: score=0.85 → gray zone
-    T->>S: detonate in process jail
-    S->>S: observe behavior (opens socket, connects out)
-    S->>A: BehaviorReport → NLP reads as narrative → DATA_EXFIL (0.97)
-    A->>P: ClassifiedEvent { score=0.97, tags=["reverse-shell","obfuscated"] }
-    P->>I: Decision: BLOCK + ALERT
-    I-->>OS: syscall denied
-    I->>Logger: log full trace
-    I->>AlertUI: notify user with full context
+    I->>A: RawEvent { pid, ppid, cmdline, env, cwd, cgroup_id }
+    A->>A: L0 structural S001 (browser spawned a shell): +0.60
+    A->>A: L3a regex misses the obfuscation: +0.00
+    A->>A: L3b NLP uncertain (confidence 0.55 < 0.6): +0.00
+    A->>T: score 0.60, tags [KNOWN_THREAT], matched [S001]
+    T->>P: no related earlier events in window, score stays 0.60
+    P->>S: band 0.2-0.8, DETONATE (post-hoc copy in v1)
+    S->>S: run in jail: open id_rsa, connect 1.2.3.4:443
+    S->>A: BehaviorReport (verdict: dirty)
+    A->>A: NLP reads report as narrative: DATA_EXFIL 0.97, adds 0.485, clamp to 1.0
+    A->>P: ClassifiedEvent { score 1.0, tags [KNOWN_THREAT, DATA_EXFIL], matched [S001] }
+    P->>L: LogEntry (true score, decision ALERT)
+    P->>U: ALERT with full context
+    P->>I: BLOCK (only with --block-mode and only if the call can still be held)
+    I-->>OS: call denied
 ```
 
 ---
@@ -465,6 +602,8 @@ sequenceDiagram
 - [ ] Compile the seed known-threat list (`threats/`): documented Tor Browser/Firefox exploit payload behavior, GTFOBins-style argument patterns, structural rules from §3; define the TOML schemas (see the implementation plan, `grabe-analyzer`)
 - [ ] Choose interception technology per OS (eBPF first on Linux)
 - [ ] Build a minimal "log everything" interceptor with no blocking
+- [ ] Decide the enforcement mechanism per OS (§4.1.1, §12 D7/D8) and write the decision down
+- [ ] Define the `config.toml` schema and the `EventLoss` / heartbeat meta-events (§4.1.9, §4.1.11)
 
 ### Phase 1 — Core Interceptor (MVP) — **Log + Alert only, no blocking**
 > v1 decision: grabe will **never block** in the first release. It logs and alerts.
@@ -477,6 +616,10 @@ sequenceDiagram
 - [ ] Build the threat-list loader: validation, hot-reload, SHA-256 of every file logged on load
 - [ ] Build the Policy Engine (ALERT-only mode — no BLOCK action in v1)
 - [ ] Write events to a local append-only log file
+- [ ] Track the process tree by cgroup/session + parent chain, not PID alone (§4.1.1)
+- [ ] Count dropped events and emit `EventLoss`; kernel-side heartbeat + 5 s outage alert (§4.1.9)
+- [ ] Build the recorder and replay harness; record benign sessions and measure the gray-zone rate (§4.1.10)
+- [ ] Generate the log HMAC key randomly and hash-chain entries (§4.1.7)
 
 ### Phase 2 — NLP Classifier & Temporal Correlator
 - [ ] Train/fine-tune the NLP command classifier (CodeBERT base, shell threat dataset)
@@ -484,18 +627,24 @@ sequenceDiagram
 - [ ] Implement the Temporal Correlator (sliding window, fragment reassembly)
 - [ ] System tray alert UI (Tauri)
 - [ ] `grabe status` CLI command
+- [ ] Script-content inspection feeding L3a/L3b (§4.1.2c)
 
 ### Phase 3 — Sandbox Detonation
 - [ ] Implement the lightweight process jail (Linux namespaces + seccomp)
 - [ ] Implement the Behavioral Observer (syscall tracing inside jail)
 - [ ] Wire NLP as post-detonation narrative classifier
 - [ ] TOML rule file support
+- [ ] Verdict semantics: `dirty` / `clean` / `timeout` / `error`; `clean` never lowers a decision (§4)
+- [ ] Detonation rate limit and timeout handling
 
 ### Phase 4 — Blocking & Hardening (opt-in)
 - [ ] Add BLOCK action behind a user opt-in flag (`grabe --block-mode`)
 - [ ] Add HMAC-signed log integrity
 - [ ] Lockdown mode (semantics: §12 D4)
 - [ ] Automated tests against real exploit payloads in a sandbox VM
+- [ ] Implement the chosen enforcement mechanism (BPF-LSM deny of L0 hash/path rules; seccomp user-notify spike)
+- [ ] Measure the **miss rate on held-out novel payloads** and publish it with the release (risk #13)
+- [ ] Optional encryption of logs at rest; decide the log anchor (§12 D11)
 
 ### Phase 5 — Advanced & Polish
 - [ ] ML-based anomaly detection for L5
@@ -515,6 +664,7 @@ sequenceDiagram
 | NLP classifier | **CodeBERT / StarEncoder** (ONNX, quantized) | Local, fast (<5 ms), injection-safe |
 | Process jail (Linux) | **Linux namespaces + seccomp-bpf** | <50 ms startup, ~5 MB overhead |
 | Process jail (Windows) | **Windows Job Objects** | Standard API, no driver needed |
+| Enforcement (opt-in, Phase 4) | **BPF-LSM** / **seccomp user-notify** (Linux) | The only mechanisms that can hold or deny a call; see §4.1.1 |
 | Config format | **TOML** | Human-readable, widely used in Rust ecosystem |
 | Log format | **JSON Lines** (JSONL) | Easy to parse, stream-friendly |
 | Alert UI | **Tauri** (Rust + web frontend) | Lightweight, cross-platform |
@@ -535,7 +685,7 @@ sequenceDiagram
 | 4 | **grabe itself becomes an attack surface** (privilege escalation via the daemon) | High | Minimal attack surface, strict sandboxing of daemon, no network exposure |
 | 5 | **eBPF CO-RE compatibility** across Linux kernel versions | Medium | Target kernel ≥ 5.8; fallback to ptrace for older kernels |
 | 6 | **Legal & ethical** — process interception may conflict with OS security policies or laws in some jurisdictions | Medium | Document clearly; user must explicitly enable; no remote telemetry |
-| 7 | **Performance** — combined Analyzer + NLP + sandbox latency | Medium | NLP <5 ms; sandbox only on gray-zone events (~2-5% of traffic) |
+| 7 | **Performance** — combined Analyzer + NLP + sandbox latency | Medium | NLP <5 ms; sandbox only on gray-zone events. The gray-zone rate is **unmeasured** (the v1 estimate of ~2–5% assumed an allowlist) — measure with the replay harness (§4.1.10); rate-limit detonations |
 | 8 | **VM-aware malware** — payload detects process jail and behaves benign | Medium | Jail resembles real system; sandbox-probing = automatic high-confidence alert |
 | 9 | **NLP prompt injection** via malicious command content | Medium | Use purpose-trained classifier only; no generalist LLM; all input treated as data |
 | 10 | **NLP model quality** — false positives/negatives in classifier | Medium | Fine-tune on real shell threat dataset; fallback to regex if confidence < threshold |
@@ -544,6 +694,15 @@ sequenceDiagram
 | 13 | **Novel low-score payload** (see §4.1.2 known limitation) | High | NLP generalization, L5 learned profile, Correlator; measure the miss rate on held-out payloads in Phase 4 |
 | 14 | **Gray-zone volume without an allowlist** — more events reach the sandbox | Medium | Measure in Phase 1/3; rate-limit detonations; tune weights; only process-spawn events reach NLP |
 | 15 | **Suppression abuse** — a suppression hides a real attack | Medium | Exact match only, expiry, always audit-logged, never applies to critical hits or sandbox evasion |
+| 16 | **Observe-only interception** — eBPF/ETW cannot hold a call, so v1 detonation is post-hoc and "block" may be impossible for spawns | High | State it (§4.1.1); BPF-LSM for in-kernel denies, seccomp user-notify for gating; no in-process hooks (§12 D7/D8) |
+| 17 | **Event flooding** — attacker overflows the ring buffer so the real event is dropped | High | `EventLoss` meta-event, `EVENT_LOSS` tag, drop bursts raise an alert; Correlator marks chains incomplete (§4.1.9) |
+| 18 | **Orphaned / double-forked children** leave the PID tree | Medium | Track by cgroup/session + parent chain (§4.1.1) |
+| 19 | **Sandbox false-clean** — jail lacks network/files/time, staged payload looks benign | High | A clean verdict never lowers a decision; `UNRESOLVED` alert; timeout adds weight (§4.1.5) |
+| 20 | **Forgeable audit log** — key derived from a world-readable value | High | Random root-only key, hash chain, optional off-box anchor (§4.1.7, §12 D11) |
+| 21 | **Log privacy** — the log is a forensic record of dark-web activity | High | `0600`, retention limit, optional encryption, redaction on display, no telemetry (§4.1.7) |
+| 22 | **Silent loss of visibility** — hook detached, daemon dead, model missing | High | Heartbeats, watchdog, tagged degradation, tray status (§4.1.9) |
+| 23 | **Script content unseen** — command line hides the payload (`sh /tmp/x`) | Medium | Script-content inspection (§4.1.2c) |
+| 24 | **Uncalibrated weights** — every number is a guess | Medium | Replay harness as a release gate (§4.1.10) |
 
 ---
 
@@ -555,6 +714,8 @@ sequenceDiagram
 - Protecting non-Tor browsers
 - Running a public threat feed (v1 ships a seed list only)
 - A default-deny / allowlist enforcement mode (see §12 D4)
+- Protecting the audit log from an attacker who already has root (detectable only with an anchor — §12 D11)
+- Full-system EDR: grabe monitors the Tor Browser tree, not every process on the host
 
 ---
 
@@ -571,6 +732,11 @@ sequenceDiagram
 | Log integrity (HMAC verification pass rate) | 100% |
 | Threat-list rules covered by a positive and a negative test | 100% |
 | Threat-list loads recorded in the audit log with file hashes | 100% |
+| Miss rate on held-out novel payloads (match no rule or hash) | Measured and reported every release; target set after the first measurement (Phase 4) |
+| Gray-zone rate on recorded benign sessions | Measured in Phase 1; initial guess < 5%, set the target after measurement |
+| Dropped events under normal browsing | 0 unreported — every drop appears as `EventLoss` |
+| Time to alert after a hook or daemon outage | < 5 s |
+| Log key derived from a world-readable source | Never (tested) |
 
 ---
 
@@ -581,6 +747,9 @@ sequenceDiagram
 3. **Write a Phase 1 spike** — a minimal eBPF program that logs every `execve` from Tor Browser
 4. **Collect the NLP training dataset** — real shell attack payloads (from CTF writeups, exploit DBs, red-team repos) + benign commands from Tor Browser operation
 5. **Benchmark the NLP model** — confirm <5 ms inference on target hardware before committing
+6. **Write the enforcement-point decision record** — what each OS can observe vs. hold (§4.1.1, D7/D8)
+7. **Build the recorder + replay harness early** — weights and the gray-zone rate cannot be tuned without it (§4.1.10)
+8. **Define `config.toml`** in `grabe-config` before any crate hard-codes a weight (§4.1.11)
 
 ---
 
@@ -598,11 +767,27 @@ sequenceDiagram
 | D4 | Lockdown mode: stricter thresholds, or a default-deny mode (which is an allowlist by another name)? | Stricter thresholds only. | Phase 4 |
 | D5 | How are threat lists updated and trusted? | Manual file drop into a root-owned directory; hashes logged. Signed update bundles later. | Phase 5 |
 | D6 | Suppression scope | Exact match + expiry (default 30 days, max 90). No wildcard suppressions. | After real false-positive data exists |
+| D7 | Sandbox verdict semantics and detonation timing | A verdict only raises suspicion; `clean`/`timeout`/`error` → Alert (low) `UNRESOLVED`, never Allow. In v1 (observe-only) detonation is post-hoc | Phase 3 |
+| D8 | Enforcement mechanism for `--block-mode` | BPF-LSM for in-kernel denies of L0 hash/path rules; seccomp user-notify spike for spawn gating; `ptrace` as fallback; no in-process hooks | Phase 4 |
+| D9 | Behavior when the hook or daemon is lost in block-mode | Fail-open for blocking, fail-loud for visibility. Fail-closed lockdown is open | Phase 4 |
+| D10 | Score combination rule | Sum, clamped to 1.0. Compare noisy-OR on the replay corpus | Phase 1 replay |
+| D11 | Log key, anchor and storage | Random 32-byte root-only key + hash chain. Anchor (TPM / off-box checkpoint) and encryption at rest later | Phase 4 |
+| D12 | Script-content inspection scope | ≤ 64 KiB, only files executed/interpreted within the Correlator window or named in interpreter arguments | Phase 2 |
+| D13 | Does a lone L1 "recent exe" (+0.2) reach Detonate? | Yes, by the exact bands (`0.2 ≤ score`); check the gray-zone rate in replay and adjust the weight, not the band | Phase 1 replay |
 
 ---
 
 ## 13. Change Log
 
+**v3 — consistency fixes and missing design pieces**
+- **Fixed:** a clean sandbox result no longer lowers the decision (it contradicted scoring rule 2); it is now `UNRESOLVED` → Alert (low).
+- **Fixed:** exact routing bands, 3-decimal comparison, score clamp, combination rule (D10); the §5 example (0.85 "gray zone") now agrees with the bands.
+- **Fixed:** structural rules get a `severity` so "never suppress a `critical` hit" is meaningful; the NLP `BENIGN` label contributes 0; the §5 diagram is a proper `mermaid` block with all participants declared.
+- **Added:** enforcement-point table and the observe-only consequence for v1 (§4.1.1, D7/D8); cgroup/session process-tree tracking.
+- **Added:** script-content inspection (§4.1.2c); sandbox fidelity limits and verdict semantics (§4.1.5).
+- **Added:** visibility and failure modes (§4.1.9); replay/evaluation harness (§4.1.10); `config.toml` schema (§4.1.11).
+- **Changed:** audit log — random key (not machine id), hash chain, privacy and retention (§4.1.7).
+- **Changed:** risk #7 (the 2–5% gray-zone figure retired); new risks #16–#24; new metrics; new decisions D7–D13; phases and next steps updated.
 **v2 — allowlist replaced by a known-threat list (denylist)**
 - Removed the version-pinned allowlist (`allowlists/<version>.toml`) and the generic fallback.
 - Added **L0 — Known threats** (hashes, IOCs, structural rules) backed by `threats/`.

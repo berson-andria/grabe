@@ -10,6 +10,15 @@ The v1 allowlist (known-good, version-pinned) was replaced by a **known-threat l
 (denylist)** in `threats/`. See `grabe-plan.md` §4.1.2 (layers), §12 (open decisions) and
 §13 (change log). If anything in this file still talks about an allowlist, it is a
 mistake: fix it or flag it.
+### Design revision v3
+v3 (see `grabe-plan.md` §13) fixes places where v2 contradicted its own rules and adds the
+missing design pieces. What changes for the code:
+- **A sandbox verdict can only raise suspicion.** `clean` / `timeout` / `error` never lower a decision; they yield `Alert (low)` tagged `UNRESOLVED`.
+- **Exact routing bands**, 3-decimal comparison, score **clamped to 1.0**, one `combine` rule.
+- **Observe-only interception in v1:** detonation is post-hoc; gating needs BPF-LSM or seccomp user-notify (Phase 4).
+- New crates **`grabe-config`** (shared `config.toml`) and **`grabe-replay`** (recorder + replay harness).
+- Audit log: random key (never the machine id), hash chain, privacy/retention; `EventLoss` and heartbeat meta-events.
+- Script-content inspection; cgroup/session process-tree tracking.
 
 ### Crate status
 *(update this table whenever a crate changes state)*
@@ -19,6 +28,8 @@ mistake: fix it or flag it.
 | `grabe-events` | Drafted, tested (std and `no_std`) | v2 changes listed in its section |
 | `grabe-watcher` | Drafted, tested on Linux | Remove allowlist code; verify on Windows; update to the pinned `sysinfo` API |
 | `grabe-ui` | Scaffolded, not yet compiled on the dev machine | `cargo run -p grabe-ui -- --demo`; rename "Always allow" → "Suppress (30 days)" |
+| `grabe-config` | Not started (new in v3) | Define `Config`, defaults, validation — do this before any crate hard-codes a weight |
+| `grabe-replay` | Not started (new in v3) | Recorder + replay harness; needed to tune weights and measure the gray-zone rate |
 | all others | Not started | Follow the build order (Part 5) |
 
 The dev machine is **Windows**. Linux-only crates (`grabe-interceptor-linux`, the Linux
@@ -50,12 +61,17 @@ crates (`#![cfg(target_os = "linux")]`).
    pass on Windows and Linux.
 10. If this plan is ambiguous or contradicts the code, **stop and ask** rather than guess,
     then record the answer in `grabe-plan.md` §12.
+11. **A layer or the sandbox can only raise suspicion.** `clean`, `timeout`, `error`, a missing
+    NLP model or an unreadable memory map add **0 or more**, never less, and never mean "safe".
+12. **Never derive a secret from a world-readable value** (machine id, hostname). The log HMAC key is random and root-only.
+13. **Event text is attacker-controlled *and* sensitive.** Do not log more than the schema needs; log files are `0600`.
+14. **No weight, threshold or band is hard-coded.** They come from `grabe-config`; every change to them ships with a `grabe-replay` report.
 
 ---
 
 ## Part 0 — Gap Analysis: What Was Missing from the Design
 
-Before writing a single line of code, these 11 gaps needed to be resolved.
+Before writing a single line of code, these 19 gaps needed to be resolved (G12–G19 were added in v3).
 They are now addressed in this document.
 
 | # | Missing piece | Where it lives |
@@ -71,6 +87,14 @@ They are now addressed in this document.
 | G9 | **NLP training pipeline** — dataset sourcing, labeling, ONNX export | `nlp-pipeline/` Python project |
 | G10 | **eBPF↔userspace IPC channel design** — ring buffer backpressure/overflow | `grabe-interceptor-linux` design |
 | G11 | **Threat-list management** — schemas, loading, validation, hot-reload, integrity logging | `grabe-analyzer` (`threats` module) + `threats/` directory |
+| G12 | **Enforcement point** — what the interceptor can observe vs. hold/deny; v1 is observe-only | `grabe-interceptor-*` Milestone 0 + `grabe-plan.md` §4.1.1, D7/D8 |
+| G13 | **Replay / evaluation harness** — record benign sessions, replay, measure gray-zone and miss rates | `grabe-replay` crate |
+| G14 | **Visibility loss** — ring-buffer flooding, detached hook, dead daemon, missing model | `grabe-interceptor-*`, `grabe-daemon` (Milestone 4), `grabe-plan.md` §4.1.9 |
+| G15 | **Process-tree tracking** — cgroup/session + parent chain, orphans, Tor daemon and transports | `grabe-interceptor-*`, `grabe-correlator` |
+| G16 | **Script-content inspection** — judge the file behind `sh /tmp/x` | `grabe-analyzer` Milestone 8 |
+| G17 | **Audit-log key and privacy** — random key, hash chain, retention, `0600` | `grabe-logger` |
+| G18 | **Failure-mode policy** — fail-open for enforcement, fail-loud for visibility | `grabe-daemon` Milestone 4, `grabe-policy` |
+| G19 | **`config.toml` schema and score combination** | `grabe-config` crate |
 
 ---
 
@@ -82,6 +106,7 @@ grabe/
 │
 ├── crates/
 │   ├── grabe-events/           ← G3: shared event schema (no_std compatible)
+│   ├── grabe-config/           ← G19: config.toml schema, defaults, validation
 │   ├── grabe-watcher/          ← G1, G7: process discovery + version detection
 │   ├── grabe-interceptor-linux/← eBPF hooks + ring buffer (Linux only)
 │   ├── grabe-interceptor-win/  ← ETW + NtCreateProcess hooks (Windows only)
@@ -91,11 +116,14 @@ grabe/
 │   ├── grabe-sandbox/          ← Process jail + Behavioral Observer
 │   ├── grabe-policy/           ← Policy Engine + rule file parser + suppressions
 │   ├── grabe-logger/           ← Audit Logger (HMAC-signed JSONL)
+│   ├── grabe-replay/           ← G13: recorder + replay/evaluation harness (bin `grabe-replay`)
 │   ├── grabe-daemon/           ← G2, G5, G8: main binary, priv-sep, watchdog, signals
 │   ├── grabe-cli/              ← G6: `grabe status`, `grabe allow`, `grabe log`
 │   └── grabe-ui/               ← Tauri alert UI
 │
 ├── threats/                    ← known-threat lists (denylist): global, NOT version-keyed
+├── config/
+│   └── config.toml             ← routing bands, weights, windows (see grabe-config)
 │   ├── hashes.toml             ← known-bad SHA-256s                    (L0)
 │   ├── structural.toml         ← behavior rules                        (L0)
 │   ├── iocs.toml               ← IP / CIDR / domain IOCs               (L0; feeds in Phase 5)
@@ -108,7 +136,7 @@ grabe/
 └── nlp-pipeline/               ← G9: Python project for NLP training
     ├── collect_dataset.py
     ├── label_dataset.py
-    ← train.py
+    ├── train.py
     ├── export_onnx.py
     ├── evaluate.py
     └── requirements.txt
@@ -149,6 +177,11 @@ other crate. Must be `no_std` compatible so the eBPF program side can also use i
 - [ ] Add `ThreatTag::KnownThreat` and `ThreatTags::KNOWN_THREAT` (bit `1 << 10`), set on every L0 hit.
 - [ ] Add `matched_rules: ArrayVec<ArrayString<32>, 8>` to `ClassifiedEvent` (ids such as `"S001"` that fired) so alerts can explain themselves.
 - [ ] Doc-comment `Decision::Allow` as "no evidence of badness found", not "trusted".
+- [ ] Add `SandboxVerdict { Dirty, Clean, Timeout, Error }` and put it in `BehaviorReport`; `Decision` gains an `alert_level` (`Info | Low | High`) so `Alert (low)` + tag `UNRESOLVED` is representable
+- [ ] Add tags/bits: `UNRESOLVED`, `SANDBOX_TIMEOUT`, `EVENT_LOSS`, `NLP_UNAVAILABLE`, `CONTENT_TRUNCATED`
+- [ ] Add `cgroup_id: u64` (and `session_id`) to `RawEvent`; add meta-events `EventKind::EventLoss { count }` and `EventKind::HookHeartbeat`
+- [ ] `ClassifiedEvent::bump` also **clamps the score to 1.0**; add a unit test (sum of 0.6 + 0.5 = 1.0)
+- [ ] Define `score_band(score: f32) -> Band` using the exact bands (`< 0.2` / `0.2..=0.8` / `> 0.8`) after rounding to 3 decimals; test the boundaries 0.199, 0.2, 0.8, 0.801
 
 **Done when:** `cargo test -p grabe-events` passes with default features and with `--no-default-features`.
 
@@ -156,6 +189,54 @@ other crate. Must be `no_std` compatible so the eBPF program side can also use i
 
 ---
 
+### `grabe-config` — Shared Configuration  *(G19, new in v3)*
+
+**Purpose:** one typed, validated `config.toml` shared by the analyzer, policy, correlator,
+sandbox and logger, so no crate hard-codes a weight or a threshold.
+
+```toml
+# config/config.toml   (every number is an INITIAL GUESS — tune with grabe-replay)
+[routing]
+allow_below = 0.2            # score <  0.2           -> Allow
+detonate_up_to = 0.8         # 0.2 <= score <= 0.8    -> Detonate; above -> Alert
+lockdown_alert_above = 0.5   # lockdown thresholds mode (plan D4)
+
+[weights]
+critical = 1.0
+high = 0.8
+medium = 0.5
+l1_exe_outside_bundle = 0.3
+l1_recent_exe = 0.2          # lands exactly on allow_below -> reaches Detonate (plan D13)
+l2_bad_origin = 0.8
+l3b_nlp = 0.5                # multiplied by confidence; Uncertain adds 0
+sandbox_timeout = 0.2
+event_loss = 0.2
+content_truncated = 0.1
+combine = "sum"              # sum | noisy_or  (result is always clamped to 1.0; plan D10)
+
+[correlator]
+windows_secs = [30, 300, 1800]
+max_events_per_tree = 4096
+
+[sandbox]
+timeout_ms = 2000
+max_detonations_per_min = 10
+
+[logger]
+rotate_hours = 24
+rotate_mb = 50
+retention_days = 30
+```
+
+**Milestone 1 tasks:**
+- [ ] `Config` structs with `serde`, `#[serde(deny_unknown_fields)]`, defaults identical to the file above
+- [ ] `Config::load(&Path)` + `validate()` (weights in 0.0–1.0, `allow_below < detonate_up_to`, windows ascending, timeouts > 0)
+- [ ] Expose `grabe config check` through the CLI
+- **Done when:** tests cover defaults parse, unknown key rejected, inverted thresholds rejected, out-of-range weight rejected.
+
+**Crates:** `serde`, `toml`, `thiserror`
+
+---
 ### `grabe-watcher` — Process Discovery & Version Detection  *(G1, G7)*
 
 **Purpose:** Find the Tor Browser main process, read its bundle location and version, and
@@ -193,9 +274,19 @@ correct bundle path and version.
 > by rate-limiting the Analyzer if drops exceed a threshold (prefer slow detection over
 > kernel instability).
 
+**Milestone 0 — Enforcement-point spike (G12):**
+- [ ] Write down what each mechanism can do (observe vs. hold/deny; table in `grabe-plan.md` §4.1.1) and record the choice in `grabe-plan.md` §12 D7/D8
+- [ ] v1 is **observe-only** (tracepoints). Do not claim blocking or pre-execution detonation anywhere in the code or UI for v1
+- [ ] Spike (Phase 4 input): BPF-LSM `bprm_check_security` denying by hash/path from a map; seccomp user-notify when grabe launches the browser
+
+> [!IMPORTANT]
+> **G14 — visibility loss.** A dropped event is a *finding*, not noise. The reader must emit
+> `EventKind::EventLoss { count }` on every drop, and a kernel-side heartbeat counter must let the
+> daemon notice a detached program within 5 s. A burst of drops is treated as a possible
+> flood-to-evade attempt (`grabe-plan.md` §4.1.9).
 **Milestone 1 tasks (eBPF program — `ebpf-programs/execve-tracer`):**
 - [ ] Write eBPF tracepoint program for `sys_enter_execve`
-- [ ] Filter by PID: only emit events from Tor Browser PID tree
+- [ ] Filter by **cgroup/session id plus parent chain** (G15), not PID alone: orphaned and double-forked children must stay in scope; include the Tor daemon and pluggable transports. Put `cgroup_id` in the event
 - [ ] Capture `(pid, ppid, cmdline, calling_address)` into ring buffer entry
 - [ ] Handle argument truncation gracefully (cmdlines > 4096 bytes)
 
@@ -203,6 +294,7 @@ correct bundle path and version.
 - [ ] Load and attach eBPF program using `aya`
 - [ ] Read ring buffer in async loop, deserialize into `RawEvent`
 - [ ] Track drop count; emit `RingBufferOverflow` metric
+- [ ] Convert drops into `EventLoss` events and the heartbeat into `HookHeartbeat` events (G14)
 - [ ] Expose a `tokio::sync::mpsc` channel of `RawEvent` to `grabe-daemon`
 - [ ] **G8**: register `SIGTERM` / `SIGINT` handler to detach eBPF before exit
 
@@ -213,6 +305,10 @@ correct bundle path and version.
 ### `grabe-interceptor-win` — ETW + NtCreateProcess Hooks  *(Windows)*
 
 **Purpose:** Same role as `grabe-interceptor-linux` but using Windows-native APIs.
+> [!WARNING]
+> ETW is **observe-only**. A `Detours` hook on `NtCreateUserProcess` runs *inside* the browser,
+> which adds attack surface and may break Tor Browser. Prefer ETW for v1; any enforcement on
+> Windows is a Phase 4 decision (`grabe-plan.md` D8). Track the tree by job object/session + parent chain (G15).
 
 **Milestone 1 tasks:**
 - [ ] Hook `NtCreateUserProcess` via Microsoft Detours (or ETW provider)
@@ -230,7 +326,7 @@ correct bundle path and version.
 produce a `ClassifiedEvent`.
 
 **Hard rules:** layers only **add** to the score; a `critical` hit sets the score to 1.0
-and skips the remaining layers; there is no allowlist and no "known good" shortcut. A
+and skips the remaining layers; there is no allowlist and no "known good" shortcut. The combined score is **clamped to 1.0** (`combine` from `grabe-config`, default `sum`); a layer that cannot run adds a tag and a small configured weight, never silence. A
 missing threat file means "no rules of that kind", never an error.
 
 **Which layers run for which event kind:** L0 all kinds (hash/structural for spawns, path
@@ -257,6 +353,7 @@ kind = "process_spawn"         # process_spawn | file_write | socket_connect
 parent_exe = ['(?i)[\\/](firefox|firefox\.real|firefox\.exe|tor-browser)$']
 exe        = ['(?i)[\\/](sh|bash|dash|zsh|cmd\.exe|powershell\.exe|pwsh\.exe)$']
 weight = 0.6                   # 0.0–1.0, added to the score
+severity = "high"              # critical | high | medium  (critical: score 1.0, short-circuit, never suppressible)
 tags = []                      # KNOWN_THREAT is added automatically on every L0 hit
 
 [[rule]]
@@ -265,6 +362,7 @@ description = "Executable launched from a temporary or world-writable location"
 kind = "process_spawn"
 exe = ['^/tmp/', '^/var/tmp/', '^/dev/shm/', '(?i)\\Temp\\']
 weight = 0.5
+severity = "medium"
 
 [[rule]]
 id = "S003"
@@ -272,6 +370,7 @@ description = "Write to a persistence location"
 kind = "file_write"
 path = ['^/etc/cron', '/var/spool/cron/', '/\.config/autostart/', '/\.(bashrc|profile|zshrc)$']
 weight = 0.7
+severity = "high"
 tags = ["PERSISTENCE"]
 
 # threats/iocs.toml                                     (L0)
@@ -298,7 +397,7 @@ steps = ["download", "make_executable", "exec_same_path"]   # step names are def
 weight = 0.9
 ```
 
-`severity` for hashes/IOCs maps to a score: `critical` → 1.0 and short-circuit,
+`severity` is required on every L0 rule. For hashes/IOCs it maps to a score; for structural rules it is metadata (the rule's `weight` is added) except `critical`, which sets 1.0 and short-circuits: `critical` → 1.0 and short-circuit,
 `high` → 0.8, `medium` → 0.5 (values live in `config.toml` under `[weights]`).
 All weights shown are **initial guesses to be tuned on recorded benign sessions.**
 
@@ -309,6 +408,11 @@ All weights shown are **initial guesses to be tuned on recorded benign sessions.
 - [ ] Unit tests: valid directory loads; bad regex rejected; duplicate id rejected; missing file = empty; invalid reload keeps the old set
 - **Done when:** `cargo test -p grabe-analyzer threats` passes.
 
+**Milestone 0b — Scoring core:**
+- [ ] One `Scorer` used by every layer: `add(delta, tags, rule_id)` ignores negatives, combines by `config.weights.combine`, clamps to 1.0
+- [ ] `score_band()` (from `grabe-events`) is the **only** place the bands are interpreted; compare after rounding to 3 decimals
+- [ ] A layer that cannot run (`NLP_UNAVAILABLE`, unreadable maps, `EVENT_LOSS` in the tree) adds its tag and configured weight
+- **Done when:** tests cover monotonicity, clamp, boundaries 0.199 / 0.2 / 0.8 / 0.801, and "missing layer never lowers the score".
 **Milestone 1 — L0 (Known threats):**
 - [ ] Hash the executable: on Linux read `/proc/<pid>/exe` (hashes what actually runs, avoids a path race), on Windows open the image path. Cache by `(path, mtime, size)`; skip files over a size cap and record that in the event
 - [ ] Match structural rules by event kind; match IP/CIDR/domain IOCs for `SocketConnect`
@@ -332,7 +436,7 @@ All weights shown are **initial guesses to be tuned on recorded benign sessions.
 > image mapping. A file-backed region is *not* proof of safety: it adds nothing.
 
 - [ ] Parse `/proc/<pid>/maps` into `Vec<MemRegion { start, end, path, perms }>`
-- [ ] Flag the call origin per the rules above (`+0.8`, tag `INJECTED_CODE`)
+- [ ] Flag the call origin per the rules above (`weights.l2_bad_origin`, default +0.8, tag `INJECTED_CODE`)
 - [ ] Cache maps per PID (invalidate on re-exec)
 - [ ] Windows: `VirtualQueryEx` + `GetMappedFileNameW`
 - **Done when:** unit tests run against fixture maps files (anonymous, rwx, deleted, memfd, normal).
@@ -344,7 +448,8 @@ All weights shown are **initial guesses to be tuned on recorded benign sessions.
 
 **Milestone 5 — L3b (NLP wire-up):**
 - [ ] Call `grabe-nlp` through an async channel and receive `NlpResult { category, confidence }`
-- [ ] Add `confidence × weight` to the score; `NlpResult::Uncertain` adds nothing
+- [ ] Add `confidence × weights.l3b_nlp` to the score; `NlpResult::Uncertain` adds nothing; the `BENIGN` category adds **0** and never lowers anything
+- [ ] If the model is missing or fails to load: add tag `NLP_UNAVAILABLE` and `0`, and tell the daemon so the tray turns yellow
 
 **Milestone 6 — L4 (Known-bad sequencing):**
 - [ ] Evaluate single-event ordering hints from `threats/sequences.toml` using a small per-PID state (e.g. exec of a path written moments earlier)
@@ -354,6 +459,11 @@ All weights shown are **initial guesses to be tuned on recorded benign sessions.
 - [ ] Exponential moving average of event frequency per event type per process tree; deviation > 3σ adds to the score
 - [ ] Learn only from events whose final score is < 0.2, and never while an alert is open (grabe-plan §12 D2)
 
+**Milestone 8 — Script-content inspection (G16):**
+- [ ] For a `ProcessSpawn` whose target is an interpreter + script file, or any file written by the tree inside the Correlator window, read at most 64 KiB from the exec'd path / open fd (not by re-resolving the path)
+- [ ] Feed the text to L3a and L3b with `source = "script"`; treat it strictly as data (never a shell, never a format string)
+- [ ] Binary files: hash only (L0). Oversize: add `CONTENT_TRUNCATED` and its weight
+- **Done when:** fixtures cover `sh /tmp/x` with `curl | sh` inside, a binary, an oversize file and a hostile file with prompt-injection text.
 **Crates:** `regex`, `sha2`, `hex`, `serde`, `toml`, `dashmap`, `notify`, `semver`, `procfs` (Linux),
 `windows-sys` (Windows), `tokio`, `tracing`, `thiserror`, plus `grabe-events`, `grabe-watcher` (bundle path) and `grabe-nlp`
 
@@ -391,6 +501,10 @@ dangerous compositions across time.
 - [ ] Cross-PID correlation: track parent-child PID relationships
 - [ ] Entropy accumulation: sum sub-threshold scores within window
 - [ ] Configurable window sizes from `config.toml`
+- [ ] Track membership by cgroup/session + parent chain (G15); re-parented orphans stay in the tree
+- [ ] When an `EventLoss` falls inside a window, mark open chains **incomplete** and add `weights.event_loss` — a gap is never treated as a clean stretch
+- [ ] Hook for script-content inspection: request a bounded read of a file when a chain ends in an exec of a recently written path
+- [ ] Cap memory with `correlator.max_events_per_tree`; on eviction record it
 
 **Crates:** `tokio`, `dashmap`, `chrono`, `serde`
 
@@ -411,7 +525,11 @@ behavior for the NLP narrative classifier.
 - [ ] Collect into `BehaviorReport { syscalls: Vec<SyscallEvent>, files_accessed, net_attempts }`
 - [ ] Detect sandbox-probing: flag any `CPUID` instruction, `/proc/cpuinfo` reads,
   or `clock_gettime` timing loops as `SANDBOX_EVASION`
-- [ ] Time limit: kill jail after 2 s if still running
+- [ ] Time limit: kill jail after `sandbox.timeout_ms` (default 2 s); a timeout yields verdict `Timeout`, tag `SANDBOX_TIMEOUT` and `weights.sandbox_timeout`
+- [ ] Verdicts: `Dirty | Clean | Timeout | Error` in `BehaviorReport`. **Only `Dirty` raises the decision; the others never lower it** and end as `Alert (low)` + `UNRESOLVED` (plan §4)
+- [ ] Rate-limit detonations (`sandbox.max_detonations_per_min`) and log skipped ones
+- [ ] Where possible mount the files the Correlator saw written into the jail so a dropped-file chain can run
+- [ ] In v1 (observe-only) detonation is **post-hoc**; label it that way in the report
 
 **Windows implementation:**
 - [ ] Create a `Job Object` with network and filesystem restrictions
@@ -431,7 +549,9 @@ a `Decision`. `Allow` means "no evidence of badness", not "trusted".
 
 **Milestone 1 tasks:**
 - [ ] Parse `config.toml` on startup and hot-reload on change (`notify`)
-- [ ] Default routing: score < 0.2 → `Allow`; 0.2–0.8 → `Detonate`; > 0.8 → `Alert` (`Block` only with `--block-mode`)
+- [ ] Default routing from `config.routing`: `score < 0.2` → `Allow`; `0.2 ≤ score ≤ 0.8` → `Detonate`; `score > 0.8` → `Alert` (`Block` only with `--block-mode`); `critical` → `Alert`, no detonation
+- [ ] Post-detonation: `Dirty` → `Alert`; `Clean` / `Timeout` / `Error` → `Alert (low)` tagged `UNRESOLVED` — **never `Allow`**. Only a valid suppression may turn it into `Allow`
+- [ ] Tests: each band, each boundary, each verdict, and "clean sandbox never produces Allow"
 - [ ] Custom deny rules: regex on `cmdline`, `exe_path`, `cwd`, `tags`
 
 **Milestone 2 — Suppressions (G6, replaces the v1 allowlist feedback loop):**
@@ -463,8 +583,10 @@ note = ""
 **Purpose:** Write every event + decision to a tamper-evident append-only JSONL log.
 
 **Milestone 1 tasks:**
-- [ ] Write `LogEntry { timestamp, event: ClassifiedEvent, decision, suppressed_by: Option<String>, hmac }` as JSONL (score, tags and matched rule ids live inside `event`; `grabe-ui` reads this shape)
-- [ ] Sign each line with HMAC-SHA256 (key derived from machine ID at install time)
+- [ ] Write `LogEntry { timestamp, event: ClassifiedEvent, decision, suppressed_by: Option<String>, prev_hmac, hmac }` as JSONL (score, tags and matched rule ids live inside `event`; `grabe-ui` reads this shape)
+- [ ] Sign each line with HMAC-SHA256 using a **random 32-byte key** generated at install (`getrandom`), stored root-only. **Never derive it from the machine id.** Each entry's HMAC covers `prev_hmac` (hash chain), so deleting or reordering lines is detectable
+- [ ] Files `0600` owned by `grabe`; retention from `logger.retention_days` (default 30); optional encryption at rest later (plan D11)
+- [ ] Record `EventLoss`, `DaemonRestarted`, `HookHeartbeatLost`, `NlpUnavailable` entries; `grabe log verify` checks the chain and reports gaps
 - [ ] Rotation: new file every 24 h or 50 MB, whichever comes first
 - [ ] Expose `grabe log tail` (via CLI) for live log viewing
 - [ ] Event ids must stay unique across daemon restarts: persist the counter (read the last id from the newest log file on start). Keep ids below 2^53 so the UI can show them
@@ -497,6 +619,15 @@ graceful shutdown.
 - [ ] On abnormal exit: eBPF programs are automatically cleaned up by the kernel
   (they are reference-counted; when all fds close, the program is unloaded)
 
+**Milestone 4 — Visibility & failure modes (G14, G18):**
+Principle: **fail-open for enforcement, fail-loud for visibility** (`grabe-plan.md` §4.1.9).
+- [ ] Heartbeat monitor: no kernel-side heartbeat for 5 s → red tray status + alert + `HookHeartbeatLost` log entry
+- [ ] Drop-burst detector over `EventLoss`: above a configured rate raise an alert (possible flood-to-evade)
+- [ ] NLP unavailable → yellow status, `NLP_UNAVAILABLE` tag, keep running
+- [ ] Log write failure / disk full → alert and keep an in-memory ring; never stop monitoring
+- [ ] On restart log `DaemonRestarted` with the time gap
+- [ ] The key file is opened before the privilege drop and its fd handed only to the logger task
+- **Done when:** integration tests simulate overflow, detached hook, missing model and full disk, and each produces the expected status and log entry.
 **Crates:** `tokio`, `tracing`, `tracing-subscriber`, `clap`, `anyhow`, `nix`
 (Linux `setuid`), `windows-sys` (Windows restricted token), `signal-hook`
 
@@ -510,10 +641,11 @@ graceful shutdown.
 |---------|-------------|
 | `grabe status` | Show daemon health, current Tor Browser PID, event counts |
 | `grabe log tail` | Tail the live JSONL audit log in a readable format |
-| `grabe log verify` | Verify HMAC integrity of all log entries |
+| `grabe log verify` | Verify the HMAC hash chain of all log entries and report gaps or reordering |
 | `grabe allow <event-id>` | Create an exact, expiring **suppression** for this event (default 30 days, `--days N`; asks for confirmation unless `--yes`) |
 | `grabe suppressions list` / `remove <id>` | Review or delete suppressions |
 | `grabe threats check` | Validate `threats/` and print the hash of each file |
+| `grabe config check` | Validate `config.toml` (thresholds, weight ranges, unknown keys) |
 | `grabe block-mode on/off` | Enable/disable active blocking (default: off) |
 | `grabe version` | Show grabe version + the detected Tor Browser version |
 
@@ -524,6 +656,30 @@ graceful shutdown.
 
 ---
 
+### `grabe-replay` — Recorder & Evaluation Harness  *(G13, new in v3)*
+
+**Purpose:** turn the guessed weights and thresholds into measured numbers. Binary name
+`grabe-replay`. Without it, Phase 1 tuning ("tune weights on recorded benign sessions") has no data.
+
+**Milestone 1 — Recorder:**
+- [ ] `grabe-replay record --out session.jsonl`: subscribe to `RawEvent`s from the daemon and write them as JSONL (opt-in, local only, `0600`)
+- [ ] Optional redaction pass (onion hostnames, user names in paths) producing a shareable copy
+- [ ] Record the Tor Browser version, grabe version and the SHA-256 of `threats/` and `config.toml` in a header line
+
+**Milestone 2 — Replay:**
+- [ ] `grabe-replay run --events <file>... --threats <dir> --config <file>`: pass every event through Analyzer + Policy offline and deterministically (NLP optional)
+- [ ] Report: score histogram, **gray-zone rate** (share of events in `0.2..=0.8`), per-rule hit counts, benign events scoring ≥ 0.2 (false-positive candidates)
+- [ ] `--compare a.toml b.toml` to show the effect of a weight or threshold change
+- [ ] `--combine sum|noisy_or` to settle plan D10
+
+**Milestone 3 — Corpora:**
+- [ ] `corpus/benign/` (recorded sessions), `corpus/exploit/` (known payload fixtures), `corpus/heldout/` (novel payloads matching no rule or hash — never used for tuning)
+- [ ] Report **detection rate** on `exploit/` and **miss rate** on `heldout/` (risk #13)
+- **Done when:** a report can be produced from fixtures in CI and the held-out set is excluded from any tuning command.
+
+**Crates:** `grabe-events`, `grabe-analyzer`, `grabe-policy`, `grabe-config`, `clap`, `serde_json`, `tracing`
+
+---
 ### `grabe-ui` — Alert UI (Tauri)
 
 **Purpose:** Show real-time alerts to the user as system tray notifications with
@@ -570,6 +726,10 @@ Each sample gets one or more labels from:
 `BENIGN | REVERSE_SHELL | DATA_EXFIL | DOWNLOAD_EXEC | PERSISTENCE | RECON | OBFUSCATED | PRIV_ESC`
 
 Multi-label (one command can be both `OBFUSCATED` and `DOWNLOAD_EXEC`).
+`BENIGN` is a training label only: at inference it contributes **0** and never lowers a score.
+Include **mimic samples** — attacker commands styled as Tor/Firefox helper invocations — so the
+model cannot learn "looks like a Tor helper = safe". Keep a **held-out family** of payload
+styles out of training and report the miss rate on it (feeds `grabe-replay` `corpus/heldout/`).
 
 ### Step 3 — Training (`train.py`)
 
@@ -623,7 +783,7 @@ live. Crates use `name = { workspace = true }`. This table lists *purpose*, not 
 |-------|--------|---------|
 | Runtime | `tokio`, `tokio-util`, `anyhow`, `thiserror`, `tracing`, `tracing-subscriber` | Async runtime, errors, logging |
 | Serialization & config | `serde`, `serde_json`, `toml`, `arrayvec`, `bitflags` | Events, config, threat lists, fixed-size `no_std` strings |
-| Crypto & integrity | `sha2`, `hmac`, `hex` | File hashing (L0), HMAC log signing |
+| Crypto & integrity | `sha2`, `hmac`, `hex`, `getrandom` | File hashing (L0), HMAC log signing, random log key |
 | Analysis | `regex`, `dashmap`, `semver`, `sysinfo`, `notify`, `chrono` | Matching, concurrent state, process discovery, hot-reload, timestamps |
 | Linux | `aya`, `aya-log`, `libc`, `nix`, `procfs`, `seccompiler`, `signal-hook` | eBPF, namespaces/sandbox, `/proc` parsing, signals |
 | Windows | `windows-sys` | ETW, memory APIs, job objects (enable only the features each crate uses) |
@@ -644,19 +804,24 @@ live. Crates use `name = { workspace = true }`. This table lists *purpose*, not 
 ```
 Week 1–2     grabe-events     Define all shared types. Nothing else can start without this.
 Week 2–3     grabe-watcher    Process discovery + version detection. Needed by interceptors.
+Week 2–3     grabe-config     Typed config.toml + validation. No crate hard-codes a weight.
 Week 3–5     grabe-interceptor-linux   eBPF spike: just log execve from Tor Browser PID.
 Week 3–5     grabe-interceptor-win     ETW spike: same goal on Windows.
+Week 3–5     enforcement spike         Write the observe-vs-hold decision (plan §4.1.1, D7/D8); cgroup/session tree tracking; EventLoss + heartbeat.
 Week 5–6     grabe-analyzer (L0+L1+L3a)  Threat-list loader, known-threat match, provenance, regex. First real detection.
 Week 6–7     grabe-policy              ALERT-only policy engine + config file.
 Week 7–8     grabe-logger              HMAC-signed JSONL log.
+Week 7–8     grabe-replay (record)     Recorder for benign sessions; start collecting the benign corpus.
 Week 7–8     grabe-daemon (v1)         Wire interceptor → analyzer → policy → logger.
 Week 8–9     grabe-cli                 `grabe status` + `grabe log tail`.
+Week 9       grabe-replay (replay)     Replay + reports: gray-zone rate, per-rule hits, false-positive candidates. Tune weights here.
 
              ── v0.1 release: log-only, no sandbox, no NLP ──
 
 Week 9–12    nlp-pipeline/     Collect dataset, train, export ONNX.
 Week 12–13   grabe-nlp         Wire ONNX model into Rust.
 Week 13–14   grabe-analyzer (L3b) Add NLP as L3b layer.
+Week 14      grabe-analyzer (L3c)      Script-content inspection (Milestone 8).
 Week 14–16   grabe-correlator  Temporal Correlator with sliding window.
 
              ── v0.2 release: NLP + temporal correlation ──
@@ -665,11 +830,12 @@ Week 16–20   grabe-sandbox     Process jail + Behavioral Observer (Linux only)
 Week 20–21   grabe-analyzer (L2) Memory map call-origin check.
 Week 21–22   grabe-ui          Tauri alert UI.
 Week 22–24   grabe-daemon (v2) Privilege separation + self-protection watchdog.
-Week 24      grabe-cli (G6)    `grabe allow` suppressions + hot-reload.
+Week 24      grabe-daemon (v2.1)       Visibility & failure modes (Milestone 4) — move earlier if hooks ship earlier.
+Week 24      grabe-cli (G6)    `grabe allow` CLI side (the suppression store and matching ship earlier with grabe-policy Milestone 2) + hot-reload.
 
              ── v0.3 release: full detection stack, Linux ──
 
-Week 25+     Windows sandbox, macOS ESF port, L4/L5 ML anomaly detection.
+Week 25+     Windows sandbox, macOS ESF port, L5 learned-profile anomaly detection (L4 already ships via `sequences.toml`); Phase 4: enforcement mechanism + held-out miss-rate report.
 ```
 
 ---
@@ -692,12 +858,15 @@ cargo new --lib crates/grabe-correlator
 cargo new --lib crates/grabe-sandbox
 cargo new --lib crates/grabe-policy
 cargo new --lib crates/grabe-logger
+cargo new --lib crates/grabe-config
+cargo new --bin  crates/grabe-replay   # set [[bin]] name = "grabe-replay"
 cargo new --bin  crates/grabe-daemon
 cargo new --bin  crates/grabe-cli      # set [[bin]] name = "grabe" in its manifest
 # crates/grabe-ui is a Tauri crate — see crates/grabe-ui/README.md
 
 # 2b. Known-threat lists (denylist)
 mkdir threats
+mkdir config                           # config/config.toml (see grabe-config)
 
 # 3. Set up NLP pipeline
 cd nlp-pipeline
