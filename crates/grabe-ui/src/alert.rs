@@ -159,7 +159,7 @@ fn newest_jsonl(dir: &Path) -> std::io::Result<Option<PathBuf>> {
             continue;
         }
         let Ok(modified) = entry.metadata().and_then(|m| m.modified()) else { continue };
-        if best.as_ref().map_or(true, |(t, p)| (modified, &path) > (*t, p)) {
+        if best.as_ref().is_none_or(|(t, p)| (modified, &path) > (*t, p)) {
             best = Some((modified, path));
         }
     }

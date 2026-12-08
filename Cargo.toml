@@ -63,6 +63,7 @@ tracing-subscriber   = { version = "0.3", features = ["env-filter"] }
 sha2        = { version = "0.11.0" }
 hmac        = { version = "0.13.0" }
 hex         = { version = "0.4" }
+getrandom   = { version = "0.3" }
 
 # Analysis
 regex       = { version = "1" }

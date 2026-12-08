@@ -189,13 +189,13 @@ fn resolve_cli() -> PathBuf {
     if let Some(p) = std::env::var_os("GRABE_CLI") {
         return p.into();
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            for name in ["grabe", "grabe.exe"] {
-                let p = dir.join(name);
-                if p.is_file() {
-                    return p;
-                }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        for name in ["grabe", "grabe.exe"] {
+            let p = dir.join(name);
+            if p.is_file() {
+                return p;
             }
         }
     }
@@ -331,10 +331,10 @@ fn main() {
         .expect("failed to build grabe-ui")
         .run(|_app, event| {
             // Tray app: keep running when the last window closes.
-            if let RunEvent::ExitRequested { api, code, .. } = event {
-                if code.is_none() {
-                    api.prevent_exit();
-                }
+            if let RunEvent::ExitRequested { api, code, .. } = event
+                && code.is_none()
+            {
+                api.prevent_exit();
             }
         });
 }

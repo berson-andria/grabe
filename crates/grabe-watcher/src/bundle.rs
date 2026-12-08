@@ -132,7 +132,7 @@ mod tests {
             parse_version("13.5").unwrap(),
             semver::Version::new(13, 5, 0)
         );
-        assert_eq!(parse_version("14.0a1").is_none(), true);
+        assert!(parse_version("14.0a1").is_none());
     }
 
     #[test]
