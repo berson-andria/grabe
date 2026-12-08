@@ -15,4 +15,6 @@
 - All event text (cmdline, paths) is attacker-controlled: never panic on it,
   never pass it to a shell.
 - If a task is ambiguous or needs a schema change, STOP and ask.
-- Do not touch crates other than the one named in the task.
+- Do not touch crates other than the ones named in the task. Exception: a new
+  tunable value must go into grabe-config (add only that key, with default,
+  validation and tests). Mention it in the report.

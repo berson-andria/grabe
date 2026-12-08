@@ -1,0 +1,17 @@
+[package]
+name = "grabe-events"
+version.workspace = true
+edition = "2024"
+
+[features]
+default = ["std", "serde"]
+std = ["arrayvec/std"]
+serde = ["dep:serde", "serde/alloc", "arrayvec/serde", "bitflags/serde"]
+
+[dependencies]
+arrayvec = { workspace = true }
+bitflags = { workspace = true }
+serde = { version = "1", default-features = false, features = ["derive"], optional = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
