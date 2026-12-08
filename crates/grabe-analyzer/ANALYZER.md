@@ -9,7 +9,7 @@ score or marks an event as known-good. The accumulated score is clamped to
 
 | Layer | ProcessSpawn | FileWrite | SocketConnect | Status |
 |-------|:-----------:|:---------:|:-------------:|--------|
-| L0 — known threats | — | — | — | Threat-set loading is active; hash/IOC/structural matching is not implemented |
+| L0 — known threats | Hashes + structural | — | — | Process-spawn checks active; file-write rules and socket IOCs are loaded but not evaluated |
 | L1 — provenance | Yes | — | — | Active |
 | L2 — call origin | — | — | — | Stub |
 | L3a — argument signatures | Yes | — | — | Active |
@@ -18,8 +18,31 @@ score or marks an event as known-good. The accumulated score is clamped to
 | L5 — anomaly scoring | — | — | — | Stub |
 
 `EventLoss` and `HookHeartbeat` are meta-events and are returned unscored without
-running layers. `FileWrite` and `SocketConnect` currently have no active layers
-and are returned unscored.
+running layers. `FileWrite` and `SocketConnect` currently have no active
+matching rules and pass through L0 without a match.
+
+### L0 — known threats
+
+For `ProcessSpawn`, L0 hashes the executable and checks the loaded SHA-256
+rules. Linux hashes `/proc/<pid>/exe`; Windows hashes the event's image path.
+Hashing runs on Tokio's blocking thread pool. Results are cached by path,
+modification time, and size. Executables over the 128 MiB cap are not hashed
+and add the configured `weights.content_truncated` plus `CONTENT_TRUNCATED`.
+An unreadable executable adds `UNRESOLVED` with zero weight.
+
+L0 also checks `process_spawn` structural rules. Each populated matcher field
+must match, alternatives within a field are ORed, and path matchers are tested
+with both slash styles. Structural rule weights are used for non-critical
+hits; severity is metadata except `critical`, which sets the score to `1.0`
+and ends event analysis. Hash-rule severity maps through the configured
+`weights.critical`, `weights.high`, or `weights.medium`. Every L0 rule hit
+adds `KNOWN_THREAT` and its rule ID.
+
+The loader still parses and validates file-write structural rules, IP/CIDR
+IOCs, and domain IOCs, but L0 does not evaluate them yet. `RawEvent` currently
+has no file-write target path or socket destination. Thus file-write rules and
+SocketConnect events (including IOC values) pass through L0 without a match;
+neither event kind is inferred from `exe_path` or `cmdline`.
 
 ## Active layers
 
@@ -65,8 +88,10 @@ bands or routing thresholds.
 
 ## Not implemented yet
 
-- **L0 matching:** threat hashes, IOCs, and structural rules are loaded and
-  validated, but do not yet score events.
+- **L0 file-write rules:** loaded and validated, but target path is absent from
+  `RawEvent`.
+- **L0 SocketConnect IOC matching:** IP/CIDR/domain IOCs are loaded and
+  validated, but the destination is absent from `RawEvent`.
 - **L2:** memory-map or call-origin checks.
 - **L3b:** NLP command-intent classification.
 - **L4:** known-bad sequencing.
@@ -79,6 +104,7 @@ bands or routing thresholds.
 ```rust,ignore
 use grabe_analyzer::{threats::{ThreatSet, ThreatWatcher}, Analyzer, AnalyzerContext};
 use grabe_config::Config;
+use grabe_events::{EventKind, RawEvent};
 use std::{path::Path, path::PathBuf, sync::Arc};
 
 let (threats, report) = ThreatSet::load_dir(Path::new("threats"))?;
@@ -88,7 +114,14 @@ let analyzer = Analyzer::new(
     AnalyzerContext { bundle_dir: Some(PathBuf::from("/opt/browser")) },
     Arc::new(threats),
 );
+let mut raw_event = RawEvent::new(1, 0, 0, 0, EventKind::ProcessSpawn);
+raw_event.set_exe_path("/opt/browser/Browser/firefox");
+let classified = analyzer.classify(1, raw_event).await?;
 ```
+
+`Analyzer::classify` is asynchronous and returns
+`Result<ClassifiedEvent, AnalyzerError>` because executable hashing is
+offloaded to Tokio's blocking thread pool.
 
 `ThreatWatcher::start(Path::new("threats"))` loads the initial threat set and
 publishes subsequent valid sets through a Tokio watch receiver. Subscribe to

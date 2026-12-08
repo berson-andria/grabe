@@ -6,9 +6,9 @@
 ## Status & Working Agreements  *(read first)*
 
 ### Design revision v2
-The v1 allowlist (known-good, version-pinned) was replaced by a **known-threat list
+The v1 allow-list (known-good, version-pinned) was replaced by a **known-threat list
 (denylist)** in `threats/`. See `grabe-plan.md` §4.1.2 (layers), §12 (open decisions) and
-§13 (change log). If anything in this file still talks about an allowlist, it is a
+§13 (change log). If anything in this file still talks about an allow-list, it is a
 mistake: fix it or flag it.
 ### Design revision v3
 v3 (see `grabe-plan.md` §13) fixes places where v2 contradicted its own rules and adds the
@@ -26,7 +26,7 @@ missing design pieces. What changes for the code:
 | Crate | State | Next action |
 |-------|-------|-------------|
 | `grabe-events` | Drafted, tested (std and `no_std`) | v2 changes listed in its section |
-| `grabe-watcher` | Drafted, tested on Linux | Remove allowlist code; verify on Windows; update to the pinned `sysinfo` API |
+| `grabe-watcher` | Drafted, tested on Linux | Remove allow-list code; verify on Windows; update to the pinned `sysinfo` API |
 | `grabe-ui` | Scaffolded, not yet compiled on the dev machine | `cargo run -p grabe-ui -- --demo`; rename "Always allow" → "Suppress (30 days)" |
 | `grabe-config` | Not started (new in v3) | Define `Config`, defaults, validation — do this before any crate hard-codes a weight |
 | `grabe-replay` | Not started (new in v3) | Recorder + replay harness; needed to tune weights and measure the gray-zone rate |
@@ -48,7 +48,7 @@ crates (`#![cfg(target_os = "linux")]`).
    `cargo check` after every change.
 4. **`grabe-events` is the contract.** Changing a public type means updating this file and
    every dependent crate in the same change.
-5. **No allowlists in the detection path.** Layers only add to the score (`delta >= 0`).
+5. **No allow-lists in the detection path.** Layers only add to the score (`delta >= 0`).
    The only downgrade is a suppression, and only inside `grabe-policy`.
 6. **All event text is attacker-controlled** (command lines, paths, working directories).
    Never pass it to a shell, build commands or file paths from it without validation,
@@ -81,7 +81,7 @@ They are now addressed in this document.
 | G3 | **Cross-platform event normalization** — Linux/Windows raw events → common schema | `grabe-events` crate |
 | G4 | **L2 implementation detail** — reading memory maps to verify call origin | `grabe-analyzer`, OS-specific modules |
 | G5 | **grabe self-protection** — attacker tries to kill the daemon | watchdog thread + pid-locked socket |
-| G6 | **False positive feedback loop** — user says "this is OK" → an exact, expiring *suppression* (not an allowlist) | `grabe-cli` + `grabe-policy` hot-reload |
+| G6 | **False positive feedback loop** — user says "this is OK" → an exact, expiring *suppression* (not an allow-list) | `grabe-cli` + `grabe-policy` hot-reload |
 | G7 | **Tor Browser bundle + version detection** — audit context only; nothing is keyed on the version | `grabe-watcher` on attach |
 | G8 | **Graceful shutdown & eBPF cleanup** — tear down kernel hooks on exit | signal handlers in `grabe-daemon` |
 | G9 | **NLP training pipeline** — dataset sourcing, labeling, ONNX export | `nlp-pipeline/` Python project |
@@ -326,7 +326,7 @@ correct bundle path and version.
 produce a `ClassifiedEvent`.
 
 **Hard rules:** layers only **add** to the score; a `critical` hit sets the score to 1.0
-and skips the remaining layers; there is no allowlist and no "known good" shortcut. The combined score is **clamped to 1.0** (`combine` from `grabe-config`, default `sum`); a layer that cannot run adds a tag and a small configured weight, never silence. A
+and skips the remaining layers; there is no allow-list and no "known good" shortcut. The combined score is **clamped to 1.0** (`combine` from `grabe-config`, default `sum`); a layer that cannot run adds a tag and a small configured weight, never silence. A
 missing threat file means "no rules of that kind", never an error.
 
 **Which layers run for which event kind:** L0 all kinds (hash/structural for spawns, path
@@ -554,7 +554,7 @@ a `Decision`. `Allow` means "no evidence of badness", not "trusted".
 - [ ] Tests: each band, each boundary, each verdict, and "clean sandbox never produces Allow"
 - [ ] Custom deny rules: regex on `cmdline`, `exe_path`, `cwd`, `tags`
 
-**Milestone 2 — Suppressions (G6, replaces the v1 allowlist feedback loop):**
+**Milestone 2 — Suppressions (G6, replaces the v1 allow-list feedback loop):**
 
 ```toml
 # suppressions.toml  (written by `grabe allow`, hot-reloaded)

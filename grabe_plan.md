@@ -3,7 +3,7 @@
 
 > [!IMPORTANT]
 > **Revision v2 — denylist model.** The v1 design filtered with a version-pinned
-> *allowlist* (known-good). v2 replaces it with a **known-threat list (denylist)**:
+> *allow-list* (known-good). v2 replaces it with a **known-threat list (denylist)**:
 > nothing is trusted for looking normal, and every layer can only *add* suspicion.
 > The summary of what changed is in §13; the points still open for debate are in §12.
 >
@@ -38,7 +38,7 @@ and blocking or alerting in real time.
 
 > [!NOTE]
 > **Core design principle: no event is ever trusted for looking "normal".**
-> grabe uses a **known-threat list (denylist)**, not an allowlist. A known-good list is
+> grabe uses a **known-threat list (denylist)**, not an allow-list. Such lists are
 > the easiest thing for an attacker to imitate (rename a binary, inject into a permitted
 > process, abuse a permitted command), so grabe never lowers suspicion because something
 > looks permitted. Every event runs through every layer that applies to it, and layers
@@ -197,7 +197,7 @@ run through the same layers (inside the bundle, L1 adds nothing).
 Receives raw event structs from the Interceptor and classifies them.
 
 > [!IMPORTANT]
-> **Denylist, not allowlist.** The Analyzer holds a *known-threat list*. A match is
+> **Denylist, not allow-list.** The Analyzer holds a *known-threat list*. A match is
 > evidence of badness; **no match is not evidence of safety** — unmatched events continue
 > through every remaining layer. Attackers can read any public list, so grabe relies on
 > three things: (1) structural rules that describe attacker *behavior* rather than
@@ -259,7 +259,7 @@ Attack: Drop a malware binary and run it
   L3a/L3b/L4/L5 judge the rest of the event.
 
 Attack: Rename the malicious binary "tor-browser-crash-reporter"
-→ The name means nothing — there is no allowlist to impersonate. L1 flags a binary
+→ The name means nothing — there is no allow-list to impersonate. L1 flags a binary
   outside the bundle or in a temp directory; L0 matches it if known.
 
 Attack: Inject shellcode into the browser, then call execve / CreateProcess from inside it
@@ -281,10 +281,10 @@ Attack: A novel technique not seen before
 ```
 
 > [!WARNING]
-> **Known limitation (cost of removing the allowlist).** A novel payload that matches no
+> **Known limitation (cost of removing the allow-list).** A novel payload that matches no
 > structural rule, runs from a normal location, uses benign-looking arguments and has an
 > unlisted hash will score low at L0–L4. Only NLP generalization, L5 and the Correlator
-> can catch it. The allowlist's "unexpected = suspicious" signal is deliberately gone
+> can catch it. The allow-list's "unexpected = suspicious" signal is deliberately gone
 > (see §12 D1, D2 and risk #13).
 
 **Coverage — what is known and what is not:**
@@ -298,7 +298,7 @@ Attack: A novel technique not seen before
 | L3b | Probabilistic (model confidence) | Measure in Phase 2 |
 | L4 | Partially deterministic (~25%) | Unvalidated estimate carried over from v1 |
 | L5 | Fully probabilistic | Phase 5 |
-| **Overall** | Hybrid | v1's "~35–45% deterministic" assumed the L1 hash allowlist and is **retired**; re-measure in Phase 1 |
+| **Overall** | Hybrid | v1's "~35–45% deterministic" assumed the L1 hash allow-list and is **retired**; re-measure in Phase 1 |
 
 ---
 
@@ -346,7 +346,7 @@ command string, regardless of encoding, aliasing, or obfuscation.
 | `PRIV_ESC` | `sudo -l; find / -perm -4000 -type f` |
 | `BENIGN` | Normal Tor Browser crash reporter invocation |
 > `BENIGN` is a *training label only*. It contributes exactly **0** and never lowers a score
-> — otherwise the classifier becomes an allowlist an attacker can imitate. Training data must
+> — otherwise the classifier becomes an allow-list an attacker can imitate. Training data must
 > include attacker commands styled as Tor/Firefox helper invocations (see the implementation plan, Part 3).
 
 **Second role — reading sandbox behavior reports as narrative:**
@@ -475,7 +475,7 @@ same username, real-looking filesystem) to make VM-evasion harder.
 | Dropped files / environment differ from the real run | The replay may take a different path | Mount the Correlator's recent-write set into the jail where possible |
 | 2 s time limit | Sleep-then-act payloads time out | `timeout` adds `sandbox_timeout` weight and tag `SANDBOX_TIMEOUT` |
 | Observe-only interceptor (v1) | The real command already ran | Detonation is post-hoc forensics in v1, a gate only where §4.1.1 allows |
-| Gray-zone volume unknown without an allowlist | Sandbox cost could spike | Rate-limit detonations (`max_detonations_per_min`); measure with the replay harness (§4.1.10) |
+| Gray-zone volume unknown without an allow-list | Sandbox cost could spike | Rate-limit detonations (`max_detonations_per_min`); measure with the replay harness (§4.1.10) |
 
 Verdicts: `dirty` · `clean` · `timeout` · `error`. Only `dirty` can raise the decision to Alert
 on its own; the others never lower it.
@@ -685,14 +685,14 @@ sequenceDiagram
 | 4 | **grabe itself becomes an attack surface** (privilege escalation via the daemon) | High | Minimal attack surface, strict sandboxing of daemon, no network exposure |
 | 5 | **eBPF CO-RE compatibility** across Linux kernel versions | Medium | Target kernel ≥ 5.8; fallback to ptrace for older kernels |
 | 6 | **Legal & ethical** — process interception may conflict with OS security policies or laws in some jurisdictions | Medium | Document clearly; user must explicitly enable; no remote telemetry |
-| 7 | **Performance** — combined Analyzer + NLP + sandbox latency | Medium | NLP <5 ms; sandbox only on gray-zone events. The gray-zone rate is **unmeasured** (the v1 estimate of ~2–5% assumed an allowlist) — measure with the replay harness (§4.1.10); rate-limit detonations |
+| 7 | **Performance** — combined Analyzer + NLP + sandbox latency | Medium | NLP <5 ms; sandbox only on gray-zone events. The gray-zone rate is **unmeasured** (the v1 estimate of ~2–5% assumed an allow-list) — measure with the replay harness (§4.1.10); rate-limit detonations |
 | 8 | **VM-aware malware** — payload detects process jail and behaves benign | Medium | Jail resembles real system; sandbox-probing = automatic high-confidence alert |
 | 9 | **NLP prompt injection** via malicious command content | Medium | Use purpose-trained classifier only; no generalist LLM; all input treated as data |
 | 10 | **NLP model quality** — false positives/negatives in classifier | Medium | Fine-tune on real shell threat dataset; fallback to regex if confidence < threshold |
 | 11 | **Stale or evadable threat list** — attackers mutate payloads (new hash, reworded command) | High | Prefer structural rules over hashes; call-context, NLP, correlation and sandbox need no list; list updates by file drop in v1, signed updates later |
 | 12 | **Threat-list tampering** — malware edits `threats/` to remove rules | High | Root-owned read-only directory; SHA-256 of every file logged on each load; an invalid file is rejected and the previous set kept |
 | 13 | **Novel low-score payload** (see §4.1.2 known limitation) | High | NLP generalization, L5 learned profile, Correlator; measure the miss rate on held-out payloads in Phase 4 |
-| 14 | **Gray-zone volume without an allowlist** — more events reach the sandbox | Medium | Measure in Phase 1/3; rate-limit detonations; tune weights; only process-spawn events reach NLP |
+| 14 | **Gray-zone volume without an allow-list** — more events reach the sandbox | Medium | Measure in Phase 1/3; rate-limit detonations; tune weights; only process-spawn events reach NLP |
 | 15 | **Suppression abuse** — a suppression hides a real attack | Medium | Exact match only, expiry, always audit-logged, never applies to critical hits or sandbox evasion |
 | 16 | **Observe-only interception** — eBPF/ETW cannot hold a call, so v1 detonation is post-hoc and "block" may be impossible for spawns | High | State it (§4.1.1); BPF-LSM for in-kernel denies, seccomp user-notify for gating; no in-process hooks (§12 D7/D8) |
 | 17 | **Event flooding** — attacker overflows the ring buffer so the real event is dropped | High | `EventLoss` meta-event, `EVENT_LOSS` tag, drop bursts raise an alert; Correlator marks chains incomplete (§4.1.9) |
@@ -713,7 +713,7 @@ sequenceDiagram
 - Anti-fingerprinting at the browser level
 - Protecting non-Tor browsers
 - Running a public threat feed (v1 ships a seed list only)
-- A default-deny / allowlist enforcement mode (see §12 D4)
+- A default-deny / allow-list enforcement mode (see §12 D4)
 - Protecting the audit log from an attacker who already has root (detectable only with an anchor — §12 D11)
 - Full-system EDR: grabe monitors the Tor Browser tree, not every process on the host
 
@@ -761,10 +761,10 @@ sequenceDiagram
 
 | ID | Question | Current default | Revisit when |
 |----|----------|-----------------|--------------|
-| D1 | Without an allowlist there is no "normal" fast path: every event with no known-threat hit still runs all applicable layers. Acceptable? | Yes. Process-spawn volume from a browser is low, and only process-spawn events reach NLP. | Phase 1 latency and gray-zone numbers |
+| D1 | Without an allow-list there is no "normal" fast path: every event with no known-threat hit still runs all applicable layers. Acceptable? | Yes. Process-spawn volume from a browser is low, and only process-spawn events reach NLP. | Phase 1 latency and gray-zone numbers |
 | D2 | Keep L5 (a learned per-machine activity profile) as the only "deviation from normal" signal? | Keep, but off by default, raise-only, Phase 5. Learn only from events whose final score < 0.2, and never while an alert is open (limits slow poisoning). | Phase 5, or earlier if poisoning is a concern |
 | D3 | How is the Tor Browser version used? | Audit context and locating the bundle only. Possible later: raise suspicion when the version is a known-vulnerable release. | Phase 4 |
-| D4 | Lockdown mode: stricter thresholds, or a default-deny mode (which is an allowlist by another name)? | Stricter thresholds only. | Phase 4 |
+| D4 | Lockdown mode: stricter thresholds, or a default-deny mode (which is an allow-list by another name)? | Stricter thresholds only. | Phase 4 |
 | D5 | How are threat lists updated and trusted? | Manual file drop into a root-owned directory; hashes logged. Signed update bundles later. | Phase 5 |
 | D6 | Suppression scope | Exact match + expiry (default 30 days, max 90). No wildcard suppressions. | After real false-positive data exists |
 | D7 | Sandbox verdict semantics and detonation timing | A verdict only raises suspicion; `clean`/`timeout`/`error` → Alert (low) `UNRESOLVED`, never Allow. In v1 (observe-only) detonation is post-hoc | Phase 3 |
@@ -788,8 +788,8 @@ sequenceDiagram
 - **Added:** visibility and failure modes (§4.1.9); replay/evaluation harness (§4.1.10); `config.toml` schema (§4.1.11).
 - **Changed:** audit log — random key (not machine id), hash chain, privacy and retention (§4.1.7).
 - **Changed:** risk #7 (the 2–5% gray-zone figure retired); new risks #16–#24; new metrics; new decisions D7–D13; phases and next steps updated.
-**v2 — allowlist replaced by a known-threat list (denylist)**
-- Removed the version-pinned allowlist (`allowlists/<version>.toml`) and the generic fallback.
+**v2 — allow-list replaced by a known-threat list (denylist)**
+- Removed the old per-version known-good file and the generic fallback.
 - Added **L0 — Known threats** (hashes, IOCs, structural rules) backed by `threats/`.
 - **L1** redefined from "binary hash matches known-good" to provenance signals that can only raise the score.
 - **L2** no longer needs a list of signed Tor modules; it flags anonymous, writable+executable, deleted or memfd-backed call origins.
