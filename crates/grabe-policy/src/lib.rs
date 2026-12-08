@@ -203,7 +203,7 @@ fn is_critical_hit(event: &ClassifiedEvent) -> bool {
 mod tests {
     use super::*;
     use chrono::{TimeDelta, Utc};
-    use grabe_events::{EventKind, RawEvent};
+    use grabe_events::{CMDLINE_CAP, EXE_PATH_CAP, EventKind, RawEvent};
 
     fn options(sandbox_enabled: bool, block_mode: bool, lockdown: bool) -> PolicyOptions {
         PolicyOptions {
@@ -457,6 +457,79 @@ mod tests {
 
     fn suppression_event() -> ClassifiedEvent {
         identifiable(event(0.9, ThreatTags::empty()))
+    }
+
+    fn long_field_event(field: &str, bytes: usize) -> ClassifiedEvent {
+        let mut event = identifiable(event(0.9, ThreatTags::empty()));
+        match field {
+            "cmdline" => event.event.set_cmdline(&"c".repeat(bytes)),
+            "exe_path" => event.event.set_exe_path(&"e".repeat(bytes)),
+            "parent_exe" => event.event.set_parent_exe(&"p".repeat(bytes)),
+            other => panic!("unknown field {other}"),
+        }
+        event
+    }
+
+    #[test]
+    fn fields_at_capacity_are_never_suppressed() {
+        for (field, capacity) in [
+            ("cmdline", CMDLINE_CAP),
+            ("exe_path", EXE_PATH_CAP),
+            ("parent_exe", EXE_PATH_CAP),
+        ] {
+            let full = long_field_event(field, capacity);
+            let full_score = full.score;
+            let suppression = Suppression::for_event("U001", &full, Utc::now()).unwrap();
+            let info = policy(enable_all())
+                .with_suppressions(Arc::new(SuppressionSet::from_entries(vec![suppression])))
+                .decide(&full, None);
+
+            assert_ne!(
+                info.decision,
+                Decision::Allow,
+                "{field} at capacity must not be suppressed"
+            );
+            assert_eq!(info.suppressed_by, None, "{field}");
+            assert_eq!(full.score, full_score, "{field} score must be unchanged");
+
+            let below = long_field_event(field, capacity - 1);
+            let suppression = Suppression::for_event("U002", &below, Utc::now()).unwrap();
+            let info = policy(enable_all())
+                .with_suppressions(Arc::new(SuppressionSet::from_entries(vec![suppression])))
+                .decide(&below, None);
+
+            assert_eq!(
+                info.decision,
+                Decision::Allow,
+                "{field} below capacity should be suppressed"
+            );
+            assert_eq!(info.suppressed_by.as_deref(), Some("U002"), "{field}");
+        }
+    }
+
+    #[test]
+    fn a_truncation_marker_prevents_matching_even_below_capacity() {
+        // A multi-byte character straddling the capacity makes `fill` cut at
+        // 4095 bytes while still flagging the command line as truncated.
+        let mut event = identifiable(event(0.9, ThreatTags::empty()));
+        event
+            .event
+            .set_cmdline(&format!("{}€", "c".repeat(CMDLINE_CAP - 1)));
+        assert!(event.event.cmdline.len() < CMDLINE_CAP);
+        assert!(
+            event
+                .event
+                .flags()
+                .contains(grabe_events::RawEventFlags::CMDLINE_TRUNCATED)
+        );
+
+        let suppression = Suppression::for_event("U001", &event, Utc::now()).unwrap();
+        let info = policy(enable_all())
+            .with_suppressions(Arc::new(SuppressionSet::from_entries(vec![suppression])))
+            .decide(&event, None);
+
+        assert_ne!(info.decision, Decision::Allow);
+        assert_eq!(info.suppressed_by, None);
     }
 
     #[test]

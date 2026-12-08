@@ -6,6 +6,17 @@
 //! [`crate::Policy`] when the event is not a critical L0 hit and does not carry
 //! the `SANDBOX_EVASION` tag.
 //!
+//! A suppression must never apply when any matched field may have been
+//! truncated, because two different originals can share the same truncated
+//! prefix (and therefore the same command-line hash). A field counts as
+//! truncated when its [`grabe_events::RawEventFlags`] truncation marker is set,
+//! or when its length has reached its capacity ([`grabe_events::CMDLINE_CAP`]
+//! for `cmdline`, [`grabe_events::EXE_PATH_CAP`] for `exe_path` and
+//! `parent_exe`). The capacity check is the only signal for `parent_exe`, which
+//! has no marker. When any matched field is truncated the lookup returns no
+//! match, so [`crate::Policy::decide`] keeps its normal (unsuppressed) decision
+//! and the score is untouched.
+//!
 //! The file is shared between the CLI and the daemon, so writes go through a
 //! temporary file in the same directory followed by a rename. The watcher
 //! mirrors the analyzer's `ThreatWatcher`: reloads are debounced and a rejected
@@ -27,7 +38,7 @@ use std::{
 };
 
 use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
-use grabe_events::ClassifiedEvent;
+use grabe_events::{CMDLINE_CAP, ClassifiedEvent, EXE_PATH_CAP, RawEventFlags};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize, Serializer, de::Deserializer};
 use sha2::{Digest, Sha256};
@@ -147,6 +158,22 @@ pub fn cmdline_sha256(cmdline: &str) -> String {
     hex::encode(Sha256::digest(cmdline.as_bytes()))
 }
 
+/// Whether a suppression match field may have been truncated.
+///
+/// `cmdline` and `exe_path` carry explicit markers on [`RawEventFlags`].
+/// `parent_exe` has no marker, and a value that exactly fills its buffer is
+/// indistinguishable from one that was cut, so any field whose length has
+/// reached its capacity is treated as truncated as well.
+fn has_truncated_match_field(event: &ClassifiedEvent) -> bool {
+    let raw = &event.event;
+    let flags = raw.flags();
+    flags.contains(RawEventFlags::CMDLINE_TRUNCATED)
+        || flags.contains(RawEventFlags::EXE_PATH_TRUNCATED)
+        || raw.cmdline.len() >= CMDLINE_CAP
+        || raw.exe_path.len() >= EXE_PATH_CAP
+        || raw.parent_exe.len() >= EXE_PATH_CAP
+}
+
 /// Summary of one suppression-file load.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SuppressionLoadReport {
@@ -255,9 +282,10 @@ impl SuppressionSet {
     /// Find the id of the suppression matching `event` at `now`.
     ///
     /// Matching is exact on all three fields. The event id is recorded on the
-    /// suppression but is not part of the match key.
+    /// suppression but is not part of the match key. No match is returned when
+    /// any matched field may have been truncated; see the module documentation.
     pub fn find_for_event_at(&self, event: &ClassifiedEvent, now: DateTime<Utc>) -> Option<&str> {
-        if self.suppressions.is_empty() {
+        if self.suppressions.is_empty() || has_truncated_match_field(event) {
             return None;
         }
         let hash = cmdline_sha256(event.event.cmdline.as_str());

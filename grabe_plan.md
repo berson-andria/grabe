@@ -444,6 +444,12 @@ Applies the final decision: `ALLOW`, `DETONATE`, `ALERT`, or (opt-in) `BLOCK`.
   expiry (default 30 days, maximum 90). A suppression only changes the *decision*; the
   true score and the suppression id are both written to the audit log. A suppression
   **never** applies to a `critical` L0 hit or to a `SANDBOX_EVASION` tag.
+  A suppression also **never** applies when any of the matched fields may have been
+  truncated: a field is treated as truncated when its truncation marker is set, or (for
+  fields without a marker) when its length reaches its capacity (`cmdline` 4096 bytes,
+  `exe_path` and `parent_exe` 512 bytes). In that case `decide()` returns the normal,
+  unsuppressed decision and the score is unchanged — otherwise two different originals
+  sharing a truncated prefix could be silenced by one suppression.
 - **Lockdown mode** (opt-in): stricter thresholds (Detonate band becomes Block, Alert
   threshold drops to 0.5). Whether lockdown should instead be a default-deny mode is
   open — see §12 D4.
