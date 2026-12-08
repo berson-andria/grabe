@@ -36,9 +36,13 @@ impl<'a> Scorer<'a> {
     }
 
     /// Record a critical detection and signal the layer to stop processing.
+    ///
+    /// A critical hit always pins the score to 1.0 and adds both `KNOWN_THREAT`
+    /// and `CRITICAL_HIT`; downstream policy uses the tag, not the score, to
+    /// identify the event as critical.
     pub fn critical_hit(&mut self, tags: ThreatTags, rule_id: Option<&str>) -> bool {
         self.classified.score = 1.0;
-        self.classified.tags |= tags;
+        self.classified.tags |= tags | ThreatTags::KNOWN_THREAT | ThreatTags::CRITICAL_HIT;
         if let Some(rule_id) = rule_id {
             self.append_rule_id(rule_id);
         }
@@ -175,5 +179,15 @@ mod tests {
         assert_eq!(scorer.classified.score, 1.0);
         assert!(scorer.classified.tags.contains(ThreatTags::KNOWN_THREAT));
         assert_eq!(scorer.classified.matched_rules[0].as_str(), "known_hash");
+    }
+
+    #[test]
+    fn critical_hit_always_adds_the_critical_hit_tag() {
+        let config = Config::default();
+        let mut classified = classified();
+        let mut scorer = Scorer::new(&mut classified, &config);
+        assert!(scorer.critical_hit(ThreatTags::empty(), Some("rule")));
+        assert!(scorer.classified.tags.contains(ThreatTags::CRITICAL_HIT));
+        assert!(scorer.classified.tags.contains(ThreatTags::KNOWN_THREAT));
     }
 }

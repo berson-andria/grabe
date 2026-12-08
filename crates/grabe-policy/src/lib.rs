@@ -14,11 +14,12 @@ use grabe_events::{
     score_band_with_thresholds,
 };
 
-/// The analyzer pins a critical L0 hit to the maximum score.
-///
-/// This mirrors `Scorer::critical_hit` in `grabe-analyzer`; it is not a routing
-/// threshold (those come from `grabe-config`).
-const CRITICAL_SCORE: f32 = 1.0;
+mod suppressions;
+pub use suppressions::{
+    DEFAULT_SUPPRESSION_DAYS, MAX_SUPPRESSION_DAYS, Suppression, SuppressionError,
+    SuppressionLoadReport, SuppressionReloadEvent, SuppressionReloadRejected, SuppressionSet,
+    SuppressionWatcher, cmdline_sha256,
+};
 
 /// Runtime switches that influence policy without changing the configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -35,12 +36,14 @@ pub struct PolicyOptions {
 
 /// A policy decision plus any tags the logger must record on top of the
 /// event's own tags. The input event is never mutated.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecisionInfo {
     pub decision: Decision,
     /// Tags the logger should add to the logged record (for example
     /// `UNRESOLVED` after a sandbox detonation that did not prove dirty).
     pub extra_tags: ThreatTags,
+    /// The suppression id that turned this decision into `Allow`, if any.
+    pub suppressed_by: Option<String>,
 }
 
 impl DecisionInfo {
@@ -48,6 +51,7 @@ impl DecisionInfo {
         Self {
             decision,
             extra_tags: ThreatTags::empty(),
+            suppressed_by: None,
         }
     }
 
@@ -55,6 +59,7 @@ impl DecisionInfo {
         Self {
             decision,
             extra_tags: ThreatTags::UNRESOLVED,
+            suppressed_by: None,
         }
     }
 }
@@ -64,21 +69,49 @@ impl DecisionInfo {
 pub struct Policy {
     config: Arc<Config>,
     opts: PolicyOptions,
+    suppressions: Option<Arc<SuppressionSet>>,
 }
 
 impl Policy {
     pub fn new(config: Arc<Config>, opts: PolicyOptions) -> Self {
-        Self { config, opts }
+        Self {
+            config,
+            opts,
+            suppressions: None,
+        }
+    }
+
+    /// Attach a set of exact suppressions. Call again (or build a new policy)
+    /// when a watcher publishes a new set.
+    pub fn with_suppressions(mut self, suppressions: Arc<SuppressionSet>) -> Self {
+        self.suppressions = Some(suppressions);
+        self
+    }
+
+    /// Replace the active suppression set without rebuilding the policy.
+    pub fn set_suppressions(&mut self, suppressions: Arc<SuppressionSet>) {
+        self.suppressions = Some(suppressions);
     }
 
     /// Decide what to do with `event`. `verdict` is the result of a sandbox
     /// detonation, when one happened.
     ///
-    /// A detonation path never returns [`Decision::Allow`].
+    /// A detonation path never returns [`Decision::Allow`] unless a valid
+    /// suppression matched. A critical L0 hit or an event tagged
+    /// `SANDBOX_EVASION` is never suppressed.
     pub fn decide(&self, event: &ClassifiedEvent, verdict: Option<SandboxVerdict>) -> DecisionInfo {
+        let info = self.decide_unsuppressed(event, verdict);
+        self.apply_suppressions(event, info)
+    }
+
+    fn decide_unsuppressed(
+        &self,
+        event: &ClassifiedEvent,
+        verdict: Option<SandboxVerdict>,
+    ) -> DecisionInfo {
         // A critical L0 hit is always an alert, never a detonation and never a
         // silent allow, regardless of the configured bands or lockdown mode.
-        if is_critical_l0_hit(event) {
+        if is_critical_hit(event) {
             return DecisionInfo::plain(Decision::Alert(AlertLevel::High));
         }
 
@@ -93,6 +126,29 @@ impl Policy {
             Band::Allow => DecisionInfo::plain(Decision::Allow),
             Band::Alert => self.alert_band_decision(),
             Band::Detonate => self.detonate_band_decision(verdict),
+        }
+    }
+
+    fn apply_suppressions(&self, event: &ClassifiedEvent, info: DecisionInfo) -> DecisionInfo {
+        // A suppression records an override; an event the engine already allows
+        // is not reported as suppressed.
+        if info.decision == Decision::Allow {
+            return info;
+        }
+        // These events must never become Allow, even with an exact match.
+        if is_critical_hit(event) || event.tags.contains(ThreatTags::SANDBOX_EVASION) {
+            return info;
+        }
+        let Some(suppressions) = &self.suppressions else {
+            return info;
+        };
+        match suppressions.find_for_event(event) {
+            Some(id) => DecisionInfo {
+                decision: Decision::Allow,
+                extra_tags: info.extra_tags,
+                suppressed_by: Some(id.to_owned()),
+            },
+            None => info,
         }
     }
 
@@ -135,17 +191,18 @@ impl Policy {
     }
 }
 
-/// A critical L0 hit is a maximum-score event tagged `KNOWN_THREAT` with a
-/// matched critical rule id.
-fn is_critical_l0_hit(event: &ClassifiedEvent) -> bool {
-    event.score >= CRITICAL_SCORE
-        && event.tags.contains(ThreatTags::KNOWN_THREAT)
-        && !event.matched_rules.is_empty()
+/// A critical L0 hit is signalled by the analyzer's `CRITICAL_HIT` tag.
+///
+/// The score is deliberately not consulted: summing non-critical evidence can
+/// reach 1.0 without ever being a critical hit.
+fn is_critical_hit(event: &ClassifiedEvent) -> bool {
+    event.tags.contains(ThreatTags::CRITICAL_HIT)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::{TimeDelta, Utc};
     use grabe_events::{EventKind, RawEvent};
 
     fn options(sandbox_enabled: bool, block_mode: bool, lockdown: bool) -> PolicyOptions {
@@ -172,7 +229,7 @@ mod tests {
     }
 
     fn critical_event() -> ClassifiedEvent {
-        let mut event = event(CRITICAL_SCORE, ThreatTags::KNOWN_THREAT);
+        let mut event = event(1.0, ThreatTags::KNOWN_THREAT | ThreatTags::CRITICAL_HIT);
         event.matched_rules.push(Default::default());
         event.matched_rules[0].push_str("known_hash_critical");
         event
@@ -259,6 +316,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn full_score_from_non_critical_hits_is_not_critical() {
+        // Reaching 1.0 by summing non-critical evidence must not be mistaken
+        // for a critical L0 hit.
+        let summed = event(1.0, ThreatTags::KNOWN_THREAT);
+        assert!(!summed.tags.contains(ThreatTags::CRITICAL_HIT));
+
+        let block_mode = policy(options(false, true, false));
+        assert_eq!(block_mode.decide(&summed, None).decision, Decision::Block);
+        assert_eq!(
+            block_mode.decide(&critical_event(), None).decision,
+            Decision::Alert(AlertLevel::High)
+        );
     }
 
     #[test]
@@ -374,5 +446,104 @@ mod tests {
             Some(SandboxVerdict::Clean),
         );
         assert_eq!(info.extra_tags, ThreatTags::UNRESOLVED);
+    }
+
+    fn identifiable(mut event: ClassifiedEvent) -> ClassifiedEvent {
+        event.event.set_exe_path("/opt/example/helper");
+        event.event.set_parent_exe("/opt/example/main");
+        event.event.set_cmdline("/opt/example/helper --run");
+        event
+    }
+
+    fn suppression_event() -> ClassifiedEvent {
+        identifiable(event(0.9, ThreatTags::empty()))
+    }
+
+    #[test]
+    fn exact_suppression_changes_only_the_decision() {
+        let event = suppression_event();
+        let score = event.score;
+        let suppression = Suppression::for_event("U001", &event, Utc::now()).unwrap();
+        let policy = policy(enable_all())
+            .with_suppressions(Arc::new(SuppressionSet::from_entries(vec![suppression])));
+
+        let info = policy.decide(&event, None);
+
+        assert_eq!(info.decision, Decision::Allow);
+        assert_eq!(info.suppressed_by.as_deref(), Some("U001"));
+        assert_eq!(event.score, score);
+    }
+
+    #[test]
+    fn suppression_requires_all_three_fields_to_match_exactly() {
+        let event = suppression_event();
+        let suppression = Suppression::for_event("U001", &event, Utc::now()).unwrap();
+        let set = Arc::new(SuppressionSet::from_entries(vec![suppression]));
+
+        let mut wrong_exe = event.clone();
+        wrong_exe.event.set_exe_path("/opt/example/other");
+        let mut wrong_hash = event.clone();
+        wrong_hash.event.set_cmdline("/opt/example/helper --other");
+        let mut wrong_parent = event.clone();
+        wrong_parent
+            .event
+            .set_parent_exe("/opt/example/other-parent");
+
+        for (field, mismatched) in [
+            ("exe_path", wrong_exe),
+            ("cmdline_sha256", wrong_hash),
+            ("parent_exe", wrong_parent),
+        ] {
+            let info = policy(enable_all())
+                .with_suppressions(Arc::clone(&set))
+                .decide(&mismatched, None);
+            assert_ne!(info.decision, Decision::Allow, "{field}");
+            assert_eq!(info.suppressed_by, None, "{field}");
+        }
+    }
+
+    #[test]
+    fn expired_suppression_is_pruned_and_never_applied() {
+        let event = suppression_event();
+        let now = Utc::now();
+        let mut suppression =
+            Suppression::for_event("U001", &event, now - TimeDelta::try_days(2).unwrap()).unwrap();
+        suppression.expires = now - TimeDelta::try_days(1).unwrap();
+        let toml = SuppressionSet::from_entries(vec![suppression])
+            .to_toml()
+            .unwrap();
+        let (set, report) = SuppressionSet::parse_at(&toml, now).unwrap();
+
+        assert!(set.is_empty());
+        assert_eq!(report.expired_pruned, 1);
+        let info = policy(enable_all())
+            .with_suppressions(Arc::new(set))
+            .decide(&event, None);
+        assert_ne!(info.decision, Decision::Allow);
+        assert_eq!(info.suppressed_by, None);
+    }
+
+    #[test]
+    fn critical_l0_hit_is_never_suppressed() {
+        let event = identifiable(critical_event());
+        let suppression = Suppression::for_event("U001", &event, Utc::now()).unwrap();
+        let info = policy(enable_all())
+            .with_suppressions(Arc::new(SuppressionSet::from_entries(vec![suppression])))
+            .decide(&event, None);
+
+        assert_eq!(info.decision, Decision::Alert(AlertLevel::High));
+        assert_eq!(info.suppressed_by, None);
+    }
+
+    #[test]
+    fn sandbox_evasion_is_never_suppressed() {
+        let event = identifiable(event(0.9, ThreatTags::SANDBOX_EVASION));
+        let suppression = Suppression::for_event("U001", &event, Utc::now()).unwrap();
+        let info = policy(enable_all())
+            .with_suppressions(Arc::new(SuppressionSet::from_entries(vec![suppression])))
+            .decide(&event, None);
+
+        assert_eq!(info.decision, Decision::Alert(AlertLevel::High));
+        assert_eq!(info.suppressed_by, None);
     }
 }
