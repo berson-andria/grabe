@@ -1,13 +1,13 @@
-//! L0 — known-threat hashes and structural process-spawn rules.
+//! L0 — known-threat executable hashes.
 //!
 //! Hashes are checked only for `ProcessSpawn`; the executable is opened on a
-//! blocking thread. File-write rules and socket IOCs remain loaded but are
-//! not evaluated: `RawEvent` does not yet carry a file-write target or socket
-//! destination.
+//! blocking thread. Process-spawn structural rules live in [`crate::l0_structural`].
+//! File-write rules and socket IOCs remain loaded but are not evaluated:
+//! `RawEvent` does not yet carry a file-write target or socket destination.
 
 use crate::{
     scorer::Scorer,
-    threats::{CompiledStructuralRule, EventKindFilter, Severity, ThreatSet},
+    threats::{Severity, ThreatSet},
 };
 use grabe_config::Config;
 use grabe_events::{EventKind, RawEvent, ThreatTags};
@@ -101,14 +101,7 @@ pub(crate) async fn check(
                 for rule in &threats.hashes {
                     if digest == rule.sha256 {
                         tracing::debug!(pid = event.pid, rule = %rule.id, "L0: executable hash matched");
-                        if add_hit(
-                            rule.severity,
-                            config,
-                            scorer,
-                            &rule.id,
-                            ThreatTags::empty(),
-                            None,
-                        ) {
+                        if add_hit(rule.severity, config, scorer, &rule.id) {
                             return Ok(true);
                         }
                     }
@@ -129,94 +122,21 @@ pub(crate) async fn check(
         }
     }
 
-    if event.event_kind != EventKind::ProcessSpawn {
-        return Ok(false);
-    }
-
-    for compiled in threats.structural_with_regex() {
-        if compiled.rule.kind != EventKindFilter::ProcessSpawn {
-            continue;
-        }
-        if !compiled.rule.parent_exe.is_empty() && event.parent_exe.is_empty() {
-            scorer.add(0.0, ThreatTags::PARENT_UNKNOWN, None);
-            continue;
-        }
-        if !matches_process_spawn(compiled, event) {
-            continue;
-        }
-
-        tracing::debug!(
-            pid = event.pid,
-            rule = %compiled.rule.id,
-            score_delta = compiled.rule.weight,
-            "L0: structural rule matched"
-        );
-        if add_hit(
-            compiled.rule.severity,
-            config,
-            scorer,
-            &compiled.rule.id,
-            structural_tags(&compiled.rule.tags),
-            Some(compiled.rule.weight),
-        ) {
-            return Ok(true);
-        }
-    }
-
     Ok(false)
 }
 
-fn add_hit(
-    severity: Severity,
-    config: &Config,
-    scorer: &mut Scorer<'_>,
-    rule_id: &str,
-    extra_tags: ThreatTags,
-    structural_weight: Option<f32>,
-) -> bool {
-    let tags = ThreatTags::KNOWN_THREAT | extra_tags;
+fn add_hit(severity: Severity, config: &Config, scorer: &mut Scorer<'_>, rule_id: &str) -> bool {
     if severity == Severity::Critical {
-        return scorer.critical_hit(tags, Some(rule_id));
+        return scorer.critical_hit(ThreatTags::KNOWN_THREAT, Some(rule_id));
     }
 
-    let delta = structural_weight.unwrap_or(match severity {
+    let delta = match severity {
         Severity::Critical => config.weights.critical,
         Severity::High => config.weights.high,
         Severity::Medium => config.weights.medium,
-    });
-    scorer.add(delta, tags, Some(rule_id));
+    };
+    scorer.add(delta, ThreatTags::KNOWN_THREAT, Some(rule_id));
     false
-}
-
-fn matches_process_spawn(rule: &CompiledStructuralRule, event: &RawEvent) -> bool {
-    (rule.parent_exe.is_empty() || matches_any_path(&rule.parent_exe, event.parent_exe.as_str()))
-        && (rule.exe.is_empty() || matches_any_path(&rule.exe, event.exe_path.as_str()))
-}
-
-fn matches_any_path(regexes: &[regex::Regex], value: &str) -> bool {
-    regexes.iter().any(|regex| {
-        regex.is_match(value)
-            || regex.is_match(&value.replace('/', "\\"))
-            || regex.is_match(&value.replace('\\', "/"))
-    })
-}
-
-fn structural_tags(names: &[String]) -> ThreatTags {
-    names.iter().fold(ThreatTags::empty(), |mut tags, name| {
-        tags |= match name.as_str() {
-            "REVERSE_SHELL" => ThreatTags::REVERSE_SHELL,
-            "DATA_EXFIL" => ThreatTags::DATA_EXFIL,
-            "DOWNLOAD_EXEC" => ThreatTags::DOWNLOAD_EXEC,
-            "PERSISTENCE" => ThreatTags::PERSISTENCE,
-            "RECON" => ThreatTags::RECON,
-            "OBFUSCATED" => ThreatTags::OBFUSCATED,
-            "PRIV_ESC" => ThreatTags::PRIV_ESC,
-            "SANDBOX_EVASION" => ThreatTags::SANDBOX_EVASION,
-            "KNOWN_THREAT" => ThreatTags::KNOWN_THREAT,
-            _ => ThreatTags::empty(),
-        };
-        tags
-    })
 }
 
 fn executable_path(event: &RawEvent) -> PathBuf {

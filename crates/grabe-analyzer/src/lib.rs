@@ -4,6 +4,7 @@
 //! or treat an event as known-good.
 
 pub mod l0;
+pub mod l0_structural;
 pub mod l1;
 pub mod l3a;
 pub mod scorer;
@@ -72,7 +73,7 @@ impl Analyzer {
         let event = classified.event.clone();
         {
             let mut scorer = scorer::Scorer::new(&mut classified, &self.config);
-            let critical = l0::check(
+            let mut critical = l0::check(
                 &event,
                 &self.threats,
                 &self.config,
@@ -81,6 +82,9 @@ impl Analyzer {
             )
             .await
             .map_err(AnalyzerError::from)?;
+            if !critical && event.event_kind == EventKind::ProcessSpawn {
+                critical = l0_structural::check(&event, &self.threats, &mut scorer);
+            }
             if !critical && event.event_kind == EventKind::ProcessSpawn {
                 if event.flags().contains(RawEventFlags::CMDLINE_UNAVAILABLE) {
                     scorer.add(0.0, ThreatTags::CMDLINE_UNAVAILABLE, None);
@@ -627,7 +631,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deferred_socket_connect_ioc_is_not_evaluated() {
+    async fn deferred_socket_rule_is_not_evaluated() {
         let threats = Arc::new(l0_test_threats());
         let analyzer = Analyzer::new(
             Arc::new(Config::default()),

@@ -30,11 +30,13 @@ modification time, and size. Executables over the 128 MiB cap are not hashed
 and add the configured `weights.content_truncated` plus `CONTENT_TRUNCATED`.
 An unreadable executable adds `UNRESOLVED` with zero weight.
 
-L0 also checks `process_spawn` structural rules. Each populated matcher field
-must match, alternatives within a field are ORed, and path matchers are tested
-with both slash styles. Structural rule weights are used for non-critical
-hits; severity is metadata except `critical`, which sets the score to `1.0`
-and ends event analysis. Hash-rule severity maps through the configured
+`l0_structural` checks `process_spawn` structural rules. Each populated matcher
+field must match (AND across fields), alternatives within a field are ORed, and
+path matchers are tested with both `/` and `\` separator styles. A rule that
+specifies `parent_exe` cannot match when the event's parent is empty; that case
+adds `PARENT_UNKNOWN` with zero weight. Structural rule weights are used for
+non-critical hits; severity is metadata except `critical`, which sets the score
+to `1.0` and ends event analysis. Hash-rule severity maps through the configured
 `weights.critical`, `weights.high`, or `weights.medium`. Every L0 rule hit
 adds `KNOWN_THREAT` and its rule ID.
 
@@ -42,7 +44,10 @@ The loader still parses and validates file-write structural rules, IP/CIDR
 IOCs, and domain IOCs, but L0 does not evaluate them yet. `RawEvent` currently
 has no file-write target path or socket destination. Thus file-write rules and
 SocketConnect events (including IOC values) pass through L0 without a match;
-neither event kind is inferred from `exe_path` or `cmdline`.
+neither event kind is inferred from `exe_path` or `cmdline`. The
+`deferred_file_write_rule_is_not_evaluated` and
+`deferred_socket_rule_is_not_evaluated` tests pin this behavior at a score of
+`0.0`.
 
 ## Active layers
 
