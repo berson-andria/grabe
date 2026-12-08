@@ -2013,6 +2013,7 @@ dependencies = [
 name = "grabe-policy"
 version = "0.1.0"
 dependencies = [
+ "grabe-config",
  "grabe-events",
  "notify",
  "regex",
