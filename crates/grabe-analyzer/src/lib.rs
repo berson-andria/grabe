@@ -13,7 +13,10 @@ pub mod threats;
 
 use grabe_config::Config;
 use grabe_events::{ClassifiedEvent, EventKind, RawEvent, RawEventFlags, ThreatTags};
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::PathBuf,
+    sync::{Arc, RwLock},
+};
 
 /// Context supplied by the process-monitoring integration.
 #[derive(Debug, Clone, Default)]
@@ -25,7 +28,7 @@ pub struct AnalyzerContext {
 #[derive(Clone)]
 pub struct Analyzer {
     config: Arc<Config>,
-    ctx: AnalyzerContext,
+    ctx: Arc<RwLock<AnalyzerContext>>,
     threats: Arc<threats::ThreatSet>,
     hash_cache: Arc<l0_hash::HashCache>,
 }
@@ -46,10 +49,22 @@ impl Analyzer {
     ) -> Self {
         Self {
             config,
-            ctx,
+            ctx: Arc::new(RwLock::new(ctx)),
             threats,
             hash_cache: Arc::new(l0_hash::HashCache::default()),
         }
+    }
+
+    /// Replace the process context after the watcher attaches or detaches.
+    ///
+    /// The context is shared by all clones of this analyzer, so a daemon can
+    /// keep a clone for classification while updating it from the watcher loop.
+    pub fn set_context(&self, ctx: AnalyzerContext) {
+        let mut current = self
+            .ctx
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *current = ctx;
     }
 
     /// Replace the active threat rules after loading or hot-reloading them.
@@ -90,7 +105,11 @@ impl Analyzer {
                 if event.flags().contains(RawEventFlags::CMDLINE_UNAVAILABLE) {
                     scorer.add(0.0, ThreatTags::CMDLINE_UNAVAILABLE, None);
                 }
-                l1::check(&event, &self.config, &self.ctx, &mut scorer);
+                let ctx = self
+                    .ctx
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                l1::check(&event, &self.config, &ctx, &mut scorer);
                 l3a::check(&event, &self.threats, &mut scorer);
             }
         }
@@ -145,6 +164,25 @@ mod tests {
 
         assert_eq!(classified.score, 0.0);
         assert!(classified.tags.contains(ThreatTags::CMDLINE_UNAVAILABLE));
+    }
+
+    #[tokio::test]
+    async fn set_context_changes_l1_outside_bundle_signal() {
+        let bundle = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let exe = outside.path().join("not-created.exe");
+        let analyzer = analyzer(None);
+        let event = || make_event(&exe.to_string_lossy(), "payload");
+
+        let before = analyzer.classify(1, event()).await.unwrap();
+        assert_eq!(before.score, 0.0);
+
+        analyzer.set_context(AnalyzerContext {
+            bundle_dir: Some(bundle.path().to_path_buf()),
+        });
+        let after = analyzer.classify(2, event()).await.unwrap();
+
+        assert_eq!(after.score, Config::default().weights.l1_exe_outside_bundle);
     }
 
     #[tokio::test]

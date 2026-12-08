@@ -1,0 +1,538 @@
+//! Daemon startup, data-directory layout and the event loop.
+//!
+//! This crate currently wires the configuration, threat lists, suppressions,
+//! analyzer, policy and audit logger together. Interceptors are deliberately not
+//! started here yet; [`EventSource`] is the seam they will plug into, with
+//! [`MockSource`] available for replaying recorded events.
+//!
+//! Privilege separation, the watchdog and signal handling are intentionally
+//! absent from this milestone.
+
+use chrono::Utc;
+use grabe_analyzer::{
+    Analyzer, AnalyzerContext, AnalyzerError,
+    threats::{FileDigest, LoadReport, ReloadEvent, ThreatError, ThreatSet, ThreatWatcher},
+};
+use grabe_config::{Config, ConfigError};
+use grabe_events::RawEvent;
+use grabe_logger::{
+    LogEntryBody, LogError, LogRecord, Logger, LoggerOptions, OpenReport, ThreatListFile,
+    generate_key, load_key,
+};
+use grabe_policy::{
+    Policy, PolicyOptions, SuppressionError, SuppressionReloadEvent, SuppressionSet,
+    SuppressionWatcher,
+};
+use grabe_watcher::WatcherEvent;
+use std::{
+    fs,
+    future::Future,
+    io,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::SystemTime,
+};
+use thiserror::Error;
+use tokio::sync::{broadcast, mpsc, watch};
+
+/// File name of the audit-log HMAC key inside the data directory.
+pub const KEY_FILE: &str = "audit.key";
+/// Sub-directory holding the audit log segments.
+pub const LOG_DIR: &str = "logs";
+/// File name of the hot-reloaded suppression list inside the data directory.
+pub const SUPPRESSIONS_FILE: &str = "suppressions.toml";
+
+/// Platform default data directory.
+///
+/// On Windows this is `%LOCALAPPDATA%\grabe`; on Unix it is `/var/lib/grabe`.
+#[cfg(windows)]
+pub fn default_data_dir() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .map(|base| base.join("grabe"))
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData\grabe"))
+}
+
+#[cfg(unix)]
+pub fn default_data_dir() -> PathBuf {
+    PathBuf::from("/var/lib/grabe")
+}
+
+#[cfg(not(any(windows, unix)))]
+pub fn default_data_dir() -> PathBuf {
+    PathBuf::from("grabe-data")
+}
+
+/// Paths derived from one data directory.
+#[derive(Debug, Clone)]
+pub struct DataPaths {
+    data_dir: PathBuf,
+}
+
+impl DataPaths {
+    pub fn new(data_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            data_dir: data_dir.into(),
+        }
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub fn key_path(&self) -> PathBuf {
+        self.data_dir.join(KEY_FILE)
+    }
+
+    pub fn log_dir(&self) -> PathBuf {
+        self.data_dir.join(LOG_DIR)
+    }
+
+    pub fn suppressions_path(&self) -> PathBuf {
+        self.data_dir.join(SUPPRESSIONS_FILE)
+    }
+}
+
+/// What [`init`] created.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InitReport {
+    pub data_dir: PathBuf,
+    pub key_path: PathBuf,
+}
+
+/// Errors from [`init`].
+#[derive(Debug, Error)]
+pub enum InitError {
+    #[error("failed to create data directory {path}: {source}")]
+    CreateDir {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("refusing to overwrite existing log key {path}")]
+    KeyExists { path: PathBuf },
+    #[error("failed to create log key {path}: {source}")]
+    Key {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+}
+
+/// Create the data directory and a fresh audit-log HMAC key.
+///
+/// The key is created exclusively, so an existing key is never overwritten.
+///
+/// On Windows the key file is protected only by the directory ACL: the current
+/// user (and anything that can read the data directory) can read it. The
+/// `TODO(windows-acl)` in `grabe-logger` tracks closing that gap.
+pub fn init(data_dir: &Path) -> Result<InitReport, InitError> {
+    fs::create_dir_all(data_dir).map_err(|source| InitError::CreateDir {
+        path: data_dir.to_path_buf(),
+        source,
+    })?;
+
+    let key_path = data_dir.join(KEY_FILE);
+    match generate_key(&key_path) {
+        Ok(()) => Ok(InitReport {
+            data_dir: data_dir.to_path_buf(),
+            key_path,
+        }),
+        Err(source) if source.kind() == io::ErrorKind::AlreadyExists => {
+            Err(InitError::KeyExists { path: key_path })
+        }
+        Err(source) => Err(InitError::Key {
+            path: key_path,
+            source,
+        }),
+    }
+}
+
+/// Paths and options needed by [`start`].
+#[derive(Debug, Clone)]
+pub struct RunOptions {
+    pub config: PathBuf,
+    pub threats: PathBuf,
+    pub data_dir: PathBuf,
+}
+
+/// Errors raised during startup and while handling an event.
+#[derive(Debug, Error)]
+pub enum DaemonError {
+    #[error("failed to load configuration {path}: {source}")]
+    Config {
+        path: PathBuf,
+        #[source]
+        source: Box<ConfigError>,
+    },
+    #[error("failed to create data directory {path}: {source}")]
+    DataDir {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("failed to load audit key {path}: {source}; run `grabe-daemon init` first")]
+    Key {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("failed to load threat list from {path}: {source}")]
+    Threats {
+        path: PathBuf,
+        #[source]
+        source: ThreatError,
+    },
+    #[error("failed to load suppressions from {path}: {source}")]
+    Suppressions {
+        path: PathBuf,
+        #[source]
+        source: SuppressionError,
+    },
+    #[error(transparent)]
+    Logger(#[from] LogError),
+    #[error(transparent)]
+    Analyzer(#[from] AnalyzerError),
+}
+
+/// A started daemon: every subsystem is loaded and the initial log records are
+/// written. Call [`Daemon::run_loop`] to process events.
+pub struct Daemon {
+    analyzer: Analyzer,
+    logger: Logger,
+    policy: Policy,
+    threat_watcher: ThreatWatcher,
+    suppression_watcher: SuppressionWatcher,
+    threat_updates: watch::Receiver<Arc<ThreatSet>>,
+    threat_events: broadcast::Receiver<ReloadEvent>,
+    suppression_updates: watch::Receiver<Arc<SuppressionSet>>,
+    suppression_events: broadcast::Receiver<SuppressionReloadEvent>,
+    open_report: OpenReport,
+    initial_threats: LoadReport,
+}
+
+impl Daemon {
+    /// The audit log opened by this run.
+    pub fn open_report(&self) -> &OpenReport {
+        &self.open_report
+    }
+
+    /// The initial threat-list load report (the same digests written to the log).
+    pub fn initial_threat_report(&self) -> &LoadReport {
+        &self.initial_threats
+    }
+}
+
+/// Load configuration, threats, suppressions and the audit log, then write the
+/// startup records.
+///
+/// Order matters: the data directory must already contain the key created by
+/// [`init`], the threat list must validate before anything is logged, and the
+/// log directory is created by [`Logger::open_dir`].
+pub fn start(options: &RunOptions) -> Result<Daemon, DaemonError> {
+    let config = Arc::new(
+        Config::load(&options.config).map_err(|source| DaemonError::Config {
+            path: options.config.clone(),
+            source: Box::new(source),
+        })?,
+    );
+
+    let paths = DataPaths::new(options.data_dir.clone());
+    fs::create_dir_all(paths.data_dir()).map_err(|source| DaemonError::DataDir {
+        path: paths.data_dir().to_path_buf(),
+        source,
+    })?;
+
+    let key_path = paths.key_path();
+    let key = load_key(&key_path).map_err(|source| DaemonError::Key {
+        path: key_path,
+        source,
+    })?;
+
+    let (threat_watcher, initial_threats) =
+        ThreatWatcher::start(&options.threats).map_err(|source| DaemonError::Threats {
+            path: options.threats.clone(),
+            source,
+        })?;
+
+    let suppressions_path = paths.suppressions_path();
+    let (suppression_watcher, suppression_report) = SuppressionWatcher::start(&suppressions_path)
+        .map_err(|source| {
+        DaemonError::Suppressions {
+            path: suppressions_path,
+            source,
+        }
+    })?;
+    tracing::info!(
+        loaded = suppression_report.loaded,
+        expired_pruned = suppression_report.expired_pruned,
+        "suppressions loaded"
+    );
+
+    let logger_options = LoggerOptions::from_config(
+        config.logger.rotate_mb,
+        config.logger.rotate_hours,
+        config.logger.retention_days,
+    );
+    let (mut logger, open_report) = Logger::open_dir(paths.log_dir(), key, logger_options)?;
+
+    // `open_dir` writes its own DaemonRestarted when it had to start a new
+    // segment after a problem. Otherwise a non-zero next sequence means this log
+    // already contains records from an earlier run.
+    if open_report.next_seq > 1 && !open_report.restarted {
+        logger.append(LogRecord::DaemonRestarted {
+            timestamp: Utc::now(),
+            gap_secs: previous_run_gap(&open_report.file),
+        })?;
+    }
+
+    logger.append(threat_list_loaded(&initial_threats))?;
+
+    let analyzer = Analyzer::new(
+        Arc::clone(&config),
+        AnalyzerContext::default(),
+        threat_watcher.current(),
+    );
+    let policy = Policy::new(Arc::clone(&config), PolicyOptions::default())
+        .with_suppressions(suppression_watcher.current());
+
+    let threat_updates = threat_watcher.subscribe();
+    let threat_events = threat_watcher.subscribe_events();
+    let suppression_updates = suppression_watcher.subscribe();
+    let suppression_events = suppression_watcher.subscribe_events();
+
+    Ok(Daemon {
+        analyzer,
+        logger,
+        policy,
+        threat_watcher,
+        suppression_watcher,
+        threat_updates,
+        threat_events,
+        suppression_updates,
+        suppression_events,
+        open_report,
+        initial_threats,
+    })
+}
+
+/// Process watcher, threat/suppression reloads and raw events until `source`
+/// ends.
+///
+/// `ProcessAttached` installs the Tor Browser bundle directory on the analyzer;
+/// `ProcessExited` clears it. A raw event is classified, decided and appended to
+/// the audit log.
+pub async fn run_loop<S: EventSource>(
+    daemon: Daemon,
+    mut source: S,
+    mut watcher_events: mpsc::Receiver<WatcherEvent>,
+) -> Result<(), DaemonError> {
+    let Daemon {
+        mut analyzer,
+        mut logger,
+        mut policy,
+        threat_watcher,
+        suppression_watcher,
+        mut threat_updates,
+        mut threat_events,
+        mut suppression_updates,
+        mut suppression_events,
+        ..
+    } = daemon;
+
+    let mut watcher_open = true;
+    let mut threat_events_open = true;
+    let mut threat_updates_open = true;
+    let mut suppression_events_open = true;
+    let mut suppression_updates_open = true;
+
+    loop {
+        tokio::select! {
+            event = watcher_events.recv(), if watcher_open => match event {
+                Some(WatcherEvent::ProcessAttached(attached)) => {
+                    tracing::info!(
+                        pid = attached.pid,
+                        bundle = %attached.bundle_dir.display(),
+                        "Tor Browser attached"
+                    );
+                    analyzer.set_context(AnalyzerContext {
+                        bundle_dir: Some(attached.bundle_dir),
+                    });
+                }
+                Some(WatcherEvent::ProcessExited { pid }) => {
+                    tracing::info!(pid, "Tor Browser exited");
+                    analyzer.set_context(AnalyzerContext::default());
+                }
+                None => watcher_open = false,
+            },
+            event = threat_events.recv(), if threat_events_open => match event {
+                Ok(ReloadEvent::Loaded(report)) => {
+                    logger.append(threat_list_loaded(&report))?;
+                    analyzer.set_threats(threat_watcher.current());
+                }
+                Ok(ReloadEvent::Rejected(rejected)) => {
+                    tracing::warn!(error = %rejected.error, "threat list reload rejected");
+                    logger.append(LogRecord::ThreatListRejected {
+                        timestamp: Utc::now(),
+                        error: rejected.error,
+                        files: threat_files(&rejected.files),
+                    })?;
+                }
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::warn!(skipped, "threat reload events lagged; resyncing");
+                    analyzer.set_threats(threat_watcher.current());
+                }
+                Err(broadcast::error::RecvError::Closed) => threat_events_open = false,
+            },
+            changed = threat_updates.changed(), if threat_updates_open => match changed {
+                Ok(()) => analyzer.set_threats(threat_watcher.current()),
+                Err(_) => threat_updates_open = false,
+            },
+            changed = suppression_updates.changed(), if suppression_updates_open => match changed {
+                Ok(()) => policy.set_suppressions(suppression_watcher.current()),
+                Err(_) => suppression_updates_open = false,
+            },
+            event = suppression_events.recv(), if suppression_events_open => match event {
+                Ok(SuppressionReloadEvent::Loaded(report)) => tracing::info!(
+                    loaded = report.loaded,
+                    expired_pruned = report.expired_pruned,
+                    "suppressions reloaded"
+                ),
+                Ok(SuppressionReloadEvent::Rejected(rejected)) => {
+                    tracing::warn!(error = %rejected.error, "suppression reload rejected");
+                }
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::warn!(skipped, "suppression reload events lagged");
+                }
+                Err(broadcast::error::RecvError::Closed) => suppression_events_open = false,
+            },
+            event = source.next() => match event {
+                Some(raw) => {
+                    let id = logger.next_event_id();
+                    let classified = analyzer.classify(id, raw).await?;
+                    let info = policy.decide(&classified, None);
+                    logger.append(LogRecord::Event(LogEntryBody {
+                        timestamp: Utc::now(),
+                        event: classified,
+                        decision: info.decision,
+                        extra_tags: info
+                            .extra_tags
+                            .iter_names()
+                            .map(|(name, _)| name.to_owned())
+                            .collect(),
+                        suppressed_by: info.suppressed_by,
+                    }))?;
+                }
+                None => break,
+            },
+        }
+    }
+
+    Ok(())
+}
+
+fn threat_list_loaded(report: &LoadReport) -> LogRecord {
+    LogRecord::ThreatListLoaded {
+        timestamp: Utc::now(),
+        files: threat_files(&report.files),
+    }
+}
+
+fn threat_files(files: &[FileDigest]) -> Vec<ThreatListFile> {
+    files
+        .iter()
+        .map(|file| ThreatListFile {
+            name: file.name.clone(),
+            sha256: file.sha256.clone(),
+            bytes: u64::try_from(file.bytes).unwrap_or(u64::MAX),
+        })
+        .collect()
+}
+
+fn previous_run_gap(file: &Path) -> u64 {
+    let Ok(modified) = fs::metadata(file).and_then(|metadata| metadata.modified()) else {
+        return 0;
+    };
+    SystemTime::now()
+        .duration_since(modified)
+        .map(|gap| gap.as_secs())
+        .unwrap_or(0)
+}
+
+/// A stream of intercepted raw events.
+///
+/// The real interceptors will implement this trait later. Keeping the trait
+/// (rather than a concrete ETW/eBPF type) lets the loop be driven by a recording
+/// in tests.
+pub trait EventSource {
+    fn next(&mut self) -> impl Future<Output = Option<RawEvent>> + Send;
+}
+
+/// An [`EventSource`] with no events. The production loop uses it until an
+/// interceptor is wired in.
+pub struct PendingSource;
+
+impl EventSource for PendingSource {
+    async fn next(&mut self) -> Option<RawEvent> {
+        std::future::pending().await
+    }
+}
+
+/// Errors while reading a recorded event file.
+#[derive(Debug, Error)]
+pub enum MockSourceError {
+    #[error("failed to read event replay file {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("invalid RawEvent JSON on line {line} of {path}: {source}")]
+    Json {
+        path: PathBuf,
+        line: usize,
+        #[source]
+        source: serde_json::Error,
+    },
+}
+
+/// Replays a JSONL file containing one [`RawEvent`] per line.
+pub struct MockSource {
+    events: std::vec::IntoIter<RawEvent>,
+}
+
+impl MockSource {
+    pub fn from_events(events: Vec<RawEvent>) -> Self {
+        Self {
+            events: events.into_iter(),
+        }
+    }
+
+    /// Read and parse a recorded event file. Blank lines are ignored.
+    pub fn from_jsonl(path: &Path) -> Result<Self, MockSourceError> {
+        let content = fs::read_to_string(path).map_err(|source| MockSourceError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let mut events = Vec::new();
+        for (index, line) in content.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let event = serde_json::from_str(line).map_err(|source| MockSourceError::Json {
+                path: path.to_path_buf(),
+                line: index + 1,
+                source,
+            })?;
+            events.push(event);
+        }
+        Ok(Self::from_events(events))
+    }
+}
+
+impl EventSource for MockSource {
+    async fn next(&mut self) -> Option<RawEvent> {
+        self.events.next()
+    }
+}

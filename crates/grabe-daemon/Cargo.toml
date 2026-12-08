@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 grabe-events     = { workspace = true }
+grabe-config     = { workspace = true }
 grabe-watcher    = { workspace = true }
 grabe-analyzer   = { workspace = true }
 grabe-nlp        = { workspace = true }
@@ -17,6 +18,12 @@ tracing            = { workspace = true }
 tracing-subscriber = { workspace = true }
 clap               = { workspace = true }
 anyhow             = { workspace = true }
+serde_json         = { workspace = true }
+chrono             = { workspace = true }
+thiserror          = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 signal-hook = { workspace = true }

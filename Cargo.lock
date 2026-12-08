@@ -1924,8 +1924,10 @@ name = "grabe-daemon"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "clap",
  "grabe-analyzer",
+ "grabe-config",
  "grabe-correlator",
  "grabe-events",
  "grabe-interceptor-linux",
@@ -1936,7 +1938,10 @@ dependencies = [
  "grabe-sandbox",
  "grabe-watcher",
  "nix",
+ "serde_json",
  "signal-hook",
+ "tempfile",
+ "thiserror 2.0.21",
  "tokio",
  "tracing",
  "tracing-subscriber",
