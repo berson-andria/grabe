@@ -627,10 +627,14 @@ fn process_start_event(record: &EVENT_RECORD, state: &CallbackState) {
             return;
         }
     };
-    let in_scope = match state.scope.lock() {
-        Ok(mut scope) => {
-            scope.process_start(captured.pid, captured.parent_pid, captured.creation_time)
-        }
+    let process_image = crate::decode_utf16(&captured.image_path);
+    let (in_scope, parent_exe) = match state.scope.lock() {
+        Ok(mut scope) => scope.process_start(
+            captured.pid,
+            captured.parent_pid,
+            captured.creation_time,
+            &process_image,
+        ),
         Err(_) => {
             report_callback_error(state, MonitorError::TrackingStateUnavailable);
             return;
@@ -685,6 +689,7 @@ fn process_start_event(record: &EVENT_RECORD, state: &CallbackState) {
             pid: captured.pid,
             parent_pid: captured.parent_pid,
             image_path: &captured.image_path,
+            parent_exe: parent_exe.as_deref(),
             command_line: looked_up_command_line.as_deref(),
             session_id: u64::from(captured.session_id),
             timestamp_ns: captured.timestamp_ns,

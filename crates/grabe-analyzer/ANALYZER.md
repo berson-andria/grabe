@@ -91,10 +91,12 @@ let analyzer = Analyzer::new(
 ```
 
 `ThreatWatcher::start(Path::new("threats"))` loads the initial threat set and
-publishes subsequent valid sets through a Tokio watch receiver. Rejected
-reloads leave the current set untouched and are available through the
-watcher's rejection subscription. The loader validates all five files
-atomically; missing files mean that rule kind is empty.
+publishes subsequent valid sets through a Tokio watch receiver. Subscribe to
+`ThreatWatcher::subscribe_events()` for `ReloadEvent::Loaded(LoadReport)` or
+`ReloadEvent::Rejected(ReloadRejected)` notifications. Successful reload
+reports include each loaded file's SHA-256; rejected reloads leave the current
+set untouched. The loader validates all five files atomically; missing files
+mean that rule kind is empty.
 
 ## Tests
 

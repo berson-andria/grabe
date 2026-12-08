@@ -12,6 +12,7 @@ pub struct ProcessStartFields<'a> {
     pub pid: u32,
     pub parent_pid: u32,
     pub image_path: &'a [u16],
+    pub parent_exe: Option<&'a str>,
     pub command_line: Option<&'a [u16]>,
     pub session_id: u64,
     pub timestamp_ns: u64,
@@ -29,6 +30,9 @@ pub fn normalize_process_start(fields: &ProcessStartFields<'_>) -> RawEvent {
     event.cgroup_id = 0;
     event.session_id = fields.session_id;
     event.set_exe_path(&decode_utf16(fields.image_path));
+    if let Some(parent_exe) = fields.parent_exe {
+        event.set_parent_exe(parent_exe);
+    }
     if let Some(command_line) = fields.command_line {
         event.set_cmdline(&decode_utf16(command_line));
     } else {
@@ -46,7 +50,7 @@ fn decode_utf16(value: &[u16]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use grabe_events::{CMDLINE_CAP, EventKind, RawEventFlags};
+    use grabe_events::{CMDLINE_CAP, EXE_PATH_CAP, EventKind, RawEventFlags};
 
     fn utf16(value: &str) -> Vec<u16> {
         value.encode_utf16().collect()
@@ -60,6 +64,7 @@ mod tests {
             pid: 42,
             parent_pid: 7,
             image_path,
+            parent_exe: None,
             command_line,
             session_id: 3,
             timestamp_ns: 123_456,
@@ -78,6 +83,7 @@ mod tests {
         assert_eq!(event.uid, 0);
         assert_eq!(event.timestamp_ns, 123_456);
         assert_eq!(event.exe_path.as_str(), r"C:\Browser\browser.exe");
+        assert!(event.parent_exe.is_empty());
         assert_eq!(event.cmdline.as_str(), "browser.exe --private");
         assert!(event.cwd.is_empty());
         assert_eq!(event.calling_address, 0);
@@ -104,6 +110,23 @@ mod tests {
 
         assert_eq!(event.exe_path.as_str(), "\u{FFFD}x");
         assert_eq!(event.cmdline.as_str(), "y\u{FFFD}");
+    }
+
+    #[test]
+    fn parent_image_is_copied_and_truncated_on_a_character_boundary() {
+        let image_path = utf16("child.exe");
+        let parent_exe = "€".repeat(EXE_PATH_CAP);
+        let mut start = fields(&image_path, Some(&[]));
+        start.parent_exe = Some(&parent_exe);
+
+        let event = normalize_process_start(&start);
+
+        assert_eq!(event.parent_exe.len(), EXE_PATH_CAP - 2);
+        assert!(event.parent_exe.is_char_boundary(event.parent_exe.len()));
+        assert_eq!(
+            event.parent_exe.as_str(),
+            &"€".repeat((EXE_PATH_CAP - 2) / 3)
+        );
     }
 
     #[test]

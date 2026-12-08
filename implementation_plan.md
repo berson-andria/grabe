@@ -122,13 +122,13 @@ grabe/
 │   └── grabe-ui/               ← Tauri alert UI
 │
 ├── threats/                    ← known-threat lists (denylist): global, NOT version-keyed
-├── config/
-│   └── config.toml             ← routing bands, weights, windows (see grabe-config)
 │   ├── hashes.toml             ← known-bad SHA-256s                    (L0)
 │   ├── structural.toml         ← behavior rules                        (L0)
 │   ├── iocs.toml               ← IP / CIDR / domain IOCs               (L0; feeds in Phase 5)
 │   ├── patterns.toml           ← argument regexes                      (L3a)
 │   └── sequences.toml          ← known-bad orderings                   (L4 + correlator)
+├── config/
+│   └── config.toml             ← routing bands, weights, windows (see grabe-config)
 │
 ├── ebpf-programs/              ← eBPF C/Rust source (compiled separately)
 │   └── execve-tracer/

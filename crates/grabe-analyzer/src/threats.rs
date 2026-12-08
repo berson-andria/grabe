@@ -29,6 +29,7 @@ const THREAT_FILES: [&str; 5] = [
     "sequences.toml",
 ];
 const MAX_FILE_BYTES: usize = 1024 * 1024;
+/// Maximum total number of rules accepted across all threat files.
 const MAX_TOTAL_RULES: usize = 10_000;
 const REGEX_SIZE_LIMIT: usize = 1024 * 1024;
 const RELOAD_DEBOUNCE: Duration = Duration::from_millis(500);
@@ -176,10 +177,17 @@ pub struct ReloadRejected {
     pub files: Vec<FileDigest>,
 }
 
+/// Result of a completed threat-directory reload.
+#[derive(Debug, Clone)]
+pub enum ReloadEvent {
+    Loaded(LoadReport),
+    Rejected(ReloadRejected),
+}
+
 /// Debounced filesystem watcher that publishes only fully valid threat sets.
 pub struct ThreatWatcher {
     updates: watch::Receiver<Arc<ThreatSet>>,
-    rejections: broadcast::Receiver<ReloadRejected>,
+    events: broadcast::Receiver<ReloadEvent>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -398,7 +406,7 @@ impl ThreatWatcher {
             })?;
         let (initial, report) = ThreatSet::load_dir(dir)?;
         let (update_tx, updates) = watch::channel(Arc::new(initial));
-        let (rejection_tx, rejections) = broadcast::channel(16);
+        let (event_tx, events) = broadcast::channel(16);
 
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
@@ -406,14 +414,7 @@ impl ThreatWatcher {
         let thread = thread::Builder::new()
             .name("grabe-threat-watcher".to_owned())
             .spawn(move || {
-                run_watch_loop(
-                    path,
-                    event_rx,
-                    update_tx,
-                    rejection_tx,
-                    thread_stop,
-                    watcher,
-                );
+                run_watch_loop(path, event_rx, update_tx, event_tx, thread_stop, watcher);
             })
             .map_err(|error| {
                 load_error(
@@ -425,7 +426,7 @@ impl ThreatWatcher {
         Ok((
             Self {
                 updates,
-                rejections,
+                events,
                 stop,
                 thread: Some(thread),
             },
@@ -438,9 +439,9 @@ impl ThreatWatcher {
         self.updates.clone()
     }
 
-    /// Subscribe to rejected reload notifications.
-    pub fn subscribe_rejections(&self) -> broadcast::Receiver<ReloadRejected> {
-        self.rejections.resubscribe()
+    /// Subscribe to successful and rejected reload notifications.
+    pub fn subscribe_events(&self) -> broadcast::Receiver<ReloadEvent> {
+        self.events.resubscribe()
     }
 
     /// Get the currently published set.
@@ -462,7 +463,7 @@ fn run_watch_loop(
     dir: std::path::PathBuf,
     events: mpsc::Receiver<notify::Result<notify::Event>>,
     updates: watch::Sender<Arc<ThreatSet>>,
-    rejections: broadcast::Sender<ReloadRejected>,
+    reload_events: broadcast::Sender<ReloadEvent>,
     stop: Arc<AtomicBool>,
     _watcher: RecommendedWatcher,
 ) {
@@ -476,10 +477,10 @@ fn run_watch_loop(
             Ok(Ok(_)) => reload_at = Some(Instant::now() + RELOAD_DEBOUNCE),
             Ok(Err(error)) => {
                 tracing::error!(%error, "threat directory watcher failed");
-                let _ = rejections.send(ReloadRejected {
+                let _ = reload_events.send(ReloadEvent::Rejected(ReloadRejected {
                     error: format!("filesystem watcher error: {error}"),
                     files: Vec::new(),
-                });
+                }));
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
@@ -495,13 +496,14 @@ fn run_watch_loop(
                         "threat set reloaded"
                     );
                     updates.send_replace(Arc::new(set));
+                    let _ = reload_events.send(ReloadEvent::Loaded(report));
                 }
                 Err(error) => {
                     tracing::error!(%error, files = ?error.files, "threat set reload rejected");
-                    let _ = rejections.send(ReloadRejected {
+                    let _ = reload_events.send(ReloadEvent::Rejected(ReloadRejected {
                         error: error.to_string(),
                         files: error.files,
-                    });
+                    }));
                 }
             }
         }
@@ -911,7 +913,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_reload_keeps_previous_set_and_emits_rejection() {
+    fn invalid_reload_emits_rejection_and_keeps_previous_set_published() {
         let directory = tempfile::tempdir().unwrap();
         write_file(
             directory.path(),
@@ -919,14 +921,17 @@ mod tests {
             &valid_pattern("P001", "0.2", "bash"),
         );
         let (watcher, _) = ThreatWatcher::start(directory.path()).unwrap();
-        let mut rejections = watcher.subscribe_rejections();
+        let mut events = watcher.subscribe_events();
         write_file(
             directory.path(),
             "patterns.toml",
             &valid_pattern("P001", "0.5", "["),
         );
 
-        let rejection = wait_for_rejection(&mut rejections);
+        let rejection = match wait_for_event(&mut events) {
+            ReloadEvent::Rejected(rejection) => rejection,
+            ReloadEvent::Loaded(_) => panic!("invalid reload unexpectedly loaded"),
+        };
         assert!(rejection.error.contains("regex"));
         assert!(
             rejection
@@ -938,7 +943,7 @@ mod tests {
     }
 
     #[test]
-    fn valid_reload_publishes_new_set() {
+    fn valid_reload_emits_load_report_with_hashes_and_publishes_new_set() {
         let directory = tempfile::tempdir().unwrap();
         write_file(
             directory.path(),
@@ -946,43 +951,42 @@ mod tests {
             &valid_pattern("P001", "0.2", "bash"),
         );
         let (watcher, _) = ThreatWatcher::start(directory.path()).unwrap();
-        let mut updates = watcher.subscribe();
+        let mut events = watcher.subscribe_events();
         write_file(
             directory.path(),
             "patterns.toml",
             &valid_pattern("P001", "0.7", "curl"),
         );
 
-        wait_for_update(&mut updates);
-        assert_eq!(updates.borrow().patterns[0].weight, 0.7);
-        assert_eq!(updates.borrow().patterns[0].regex, "curl");
+        let report = match wait_for_event(&mut events) {
+            ReloadEvent::Loaded(report) => report,
+            ReloadEvent::Rejected(rejection) => {
+                panic!("valid reload unexpectedly rejected: {}", rejection.error)
+            }
+        };
+        assert_eq!(report.files.len(), 1);
+        for file in report.files {
+            let contents = std::fs::read(directory.path().join(&file.name)).unwrap();
+            assert_eq!(file.sha256, hex::encode(Sha256::digest(&contents)));
+        }
+        assert_eq!(watcher.current().patterns[0].weight, 0.7);
+        assert_eq!(watcher.current().patterns[0].regex, "curl");
     }
 
-    fn wait_for_rejection(receiver: &mut broadcast::Receiver<ReloadRejected>) -> ReloadRejected {
+    fn wait_for_event(receiver: &mut broadcast::Receiver<ReloadEvent>) -> ReloadEvent {
         let deadline = Instant::now() + Duration::from_secs(8);
         loop {
             match receiver.try_recv() {
-                Ok(rejection) => return rejection,
+                Ok(event) => return event,
                 Err(broadcast::error::TryRecvError::Empty)
                 | Err(broadcast::error::TryRecvError::Lagged(_)) => {}
                 Err(broadcast::error::TryRecvError::Closed) => {
-                    panic!("rejection channel closed before reload result")
+                    panic!("reload event channel closed before result")
                 }
-            }
-            assert!(Instant::now() < deadline, "timed out waiting for rejection");
-            thread::sleep(Duration::from_millis(25));
-        }
-    }
-
-    fn wait_for_update(receiver: &mut watch::Receiver<Arc<ThreatSet>>) {
-        let deadline = Instant::now() + Duration::from_secs(8);
-        loop {
-            if receiver.has_changed().unwrap_or(false) {
-                return;
             }
             assert!(
                 Instant::now() < deadline,
-                "timed out waiting for threat update"
+                "timed out waiting for reload event"
             );
             thread::sleep(Duration::from_millis(25));
         }
