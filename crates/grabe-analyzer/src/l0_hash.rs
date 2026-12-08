@@ -7,7 +7,8 @@
 //! Linux hashes `/proc/<pid>/exe`, which is the image that actually runs.
 //! Windows opens the image path carried by the event. Results are cached by
 //! `(path, mtime, size)`; a file that exceeds the size cap is reported as
-//! truncated rather than clean, and an unreadable image adds zero score.
+//! truncated rather than clean, and an unreadable image adds `HASH_UNAVAILABLE`
+//! with zero score.
 
 use crate::{
     scorer::Scorer,
@@ -172,7 +173,7 @@ pub(crate) fn apply(verdict: HashVerdict, config: &Config, scorer: &mut Scorer<'
             false
         }
         HashVerdict::Unreadable => {
-            scorer.add(0.0, ThreatTags::UNRESOLVED, None);
+            scorer.add(0.0, ThreatTags::HASH_UNAVAILABLE, None);
             false
         }
     }
@@ -365,7 +366,7 @@ mod tests {
     }
 
     #[test]
-    fn unreadable_image_adds_zero_and_does_not_lower_the_score() {
+    fn unreadable_image_adds_hash_unavailable_without_weight() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("missing-image");
         let hashes = threats_with(hash_rule("H001", "0".repeat(64), Severity::High));
@@ -382,7 +383,8 @@ mod tests {
         }
 
         assert_eq!(classified.score, 0.4);
-        assert!(classified.tags.contains(ThreatTags::UNRESOLVED));
+        assert!(classified.tags.contains(ThreatTags::HASH_UNAVAILABLE));
+        assert!(!classified.tags.contains(ThreatTags::UNRESOLVED));
         assert!(!classified.tags.contains(ThreatTags::KNOWN_THREAT));
         assert!(classified.matched_rules.is_empty());
     }

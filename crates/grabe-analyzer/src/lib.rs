@@ -582,7 +582,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unreadable_hash_target_adds_unresolved_without_weight() {
+    async fn unreadable_hash_target_adds_hash_unavailable_without_weight() {
         let directory = tempfile::tempdir().unwrap();
         let exe = directory.path().join("missing-image");
         std::fs::write(
@@ -608,7 +608,8 @@ mod tests {
         };
         let classified = analyzer.classify(1, event).await.unwrap();
 
-        assert!(classified.tags.contains(ThreatTags::UNRESOLVED));
+        assert!(classified.tags.contains(ThreatTags::HASH_UNAVAILABLE));
+        assert!(!classified.tags.contains(ThreatTags::UNRESOLVED));
         assert_eq!(classified.score, 0.0);
         assert!(classified.matched_rules.is_empty());
     }

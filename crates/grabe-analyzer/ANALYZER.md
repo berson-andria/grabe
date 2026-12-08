@@ -28,7 +28,7 @@ rules. Linux hashes `/proc/<pid>/exe`; Windows hashes the event's image path.
 Hashing runs on Tokio's blocking thread pool. Results are cached by path,
 modification time, and size. Executables over the 64 MiB cap are not hashed
 and add the configured `weights.content_truncated` plus `CONTENT_TRUNCATED`.
-An unreadable executable adds `UNRESOLVED` with zero weight.
+An unreadable executable adds `HASH_UNAVAILABLE` with zero weight.
 
 The synchronous hashing and matching implementation lives in `l0_hash`; it is
 deliberately free of Tokio so it can be unit-tested and moved to any blocking
