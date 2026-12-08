@@ -4,6 +4,7 @@
 //! or treat an event as known-good.
 
 pub mod l0;
+pub mod l0_hash;
 pub mod l0_structural;
 pub mod l1;
 pub mod l3a;
@@ -26,7 +27,7 @@ pub struct Analyzer {
     config: Arc<Config>,
     ctx: AnalyzerContext,
     threats: Arc<threats::ThreatSet>,
-    hash_cache: Arc<l0::HashCache>,
+    hash_cache: Arc<l0_hash::HashCache>,
 }
 
 /// Errors raised while evaluating an event.
@@ -47,7 +48,7 @@ impl Analyzer {
             config,
             ctx,
             threats,
-            hash_cache: Arc::new(l0::HashCache::default()),
+            hash_cache: Arc::new(l0_hash::HashCache::default()),
         }
     }
 
@@ -75,7 +76,7 @@ impl Analyzer {
             let mut scorer = scorer::Scorer::new(&mut classified, &self.config);
             let mut critical = l0::check(
                 &event,
-                &self.threats,
+                Arc::clone(&self.threats),
                 &self.config,
                 Arc::clone(&self.hash_cache),
                 &mut scorer,
@@ -548,7 +549,7 @@ mod tests {
         let exe = directory.path().join("oversized");
         std::fs::File::create(&exe)
             .unwrap()
-            .set_len(l0::MAX_EXECUTABLE_HASH_BYTES + 1)
+            .set_len(l0_hash::MAX_EXECUTABLE_HASH_BYTES + 1)
             .unwrap();
         std::fs::write(
             directory.path().join("hashes.toml"),
@@ -679,9 +680,9 @@ mod tests {
             assert!(
                 !l0::check(
                     &event,
-                    &threats,
+                    Arc::clone(&threats),
                     &config,
-                    Arc::new(l0::HashCache::default()),
+                    Arc::new(l0_hash::HashCache::default()),
                     &mut scorer,
                 )
                 .await
