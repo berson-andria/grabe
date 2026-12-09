@@ -1,9 +1,7 @@
 //! Daemon startup, data-directory layout and the event loop.
 //!
-//! This crate currently wires the configuration, threat lists, suppressions,
-//! analyzer, policy and audit logger together. Interceptors are deliberately not
-//! started here yet; [`EventSource`] is the seam they will plug into, with
-//! [`MockSource`] available for replaying recorded events.
+//! This crate wires configuration, analysis, policy and logging. Windows ETW
+//! is connected by the binary; the Linux interceptor is not wired yet.
 //!
 //! Privilege separation, the watchdog and signal handling are intentionally
 //! absent from this milestone.
@@ -724,8 +722,11 @@ pub trait EventSource {
 
 /// An [`EventSource`] with no events. The production loop uses it until an
 /// interceptor is wired in.
+/// Linux placeholder while the Linux interceptor is not wired yet.
+#[cfg(not(windows))]
 pub struct PendingSource;
 
+#[cfg(not(windows))]
 impl EventSource for PendingSource {
     async fn next(&mut self) -> Option<RawEvent> {
         std::future::pending().await
