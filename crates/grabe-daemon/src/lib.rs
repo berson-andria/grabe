@@ -15,6 +15,7 @@ use grabe_analyzer::{
 };
 use grabe_config::{Config, ConfigError};
 use grabe_events::RawEvent;
+use grabe_events::{AlertLevel, Decision, EventKind};
 use grabe_logger::{
     LogEntryBody, LogError, LogRecord, Logger, LoggerOptions, OpenReport, ThreatListFile,
     generate_key, load_key,
@@ -25,12 +26,13 @@ use grabe_policy::{
 };
 use grabe_watcher::WatcherEvent;
 use std::{
+    collections::VecDeque,
     fs,
     future::Future,
     io,
     path::{Path, PathBuf},
     sync::Arc,
-    time::SystemTime,
+    time::{Duration, Instant, SystemTime},
 };
 use thiserror::Error;
 use tokio::sync::{broadcast, mpsc, watch};
@@ -209,6 +211,22 @@ pub struct Daemon {
     suppression_events: broadcast::Receiver<SuppressionReloadEvent>,
     open_report: OpenReport,
     initial_threats: LoadReport,
+    log_dir: PathBuf,
+    log_key: grabe_logger::Key,
+    logger_options: LoggerOptions,
+    alerts: broadcast::Sender<DaemonAlert>,
+    drop_burst_per_min: u64,
+    heartbeat_timeout_secs: u64,
+    memory_ring_events: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum DaemonAlert {
+    Event(Box<LogEntryBody>),
+    EventLoss { count: u64 },
+    DropBurst { count: u64, level: AlertLevel },
+    HeartbeatLost { level: AlertLevel },
+    LoggerFailure { message: String },
 }
 
 impl Daemon {
@@ -220,6 +238,11 @@ impl Daemon {
     /// The initial threat-list load report (the same digests written to the log).
     pub fn initial_threat_report(&self) -> &LoadReport {
         &self.initial_threats
+    }
+
+    /// Subscribe to alerts raised by the event loop.
+    pub fn subscribe_alerts(&self) -> broadcast::Receiver<DaemonAlert> {
+        self.alerts.subscribe()
     }
 }
 
@@ -274,7 +297,8 @@ pub fn start(options: &RunOptions) -> Result<Daemon, DaemonError> {
         config.logger.rotate_hours,
         config.logger.retention_days,
     );
-    let (mut logger, open_report) = Logger::open_dir(paths.log_dir(), key, logger_options)?;
+    let log_dir = paths.log_dir();
+    let (mut logger, open_report) = Logger::open_dir(&log_dir, key.clone(), logger_options)?;
 
     // `open_dir` writes its own DaemonRestarted when it had to start a new
     // segment after a problem. Otherwise a non-zero next sequence means this log
@@ -301,6 +325,7 @@ pub fn start(options: &RunOptions) -> Result<Daemon, DaemonError> {
     let suppression_updates = suppression_watcher.subscribe();
     let suppression_events = suppression_watcher.subscribe_events();
 
+    let (alerts, _) = broadcast::channel(256);
     Ok(Daemon {
         analyzer,
         logger,
@@ -313,6 +338,13 @@ pub fn start(options: &RunOptions) -> Result<Daemon, DaemonError> {
         suppression_events,
         open_report,
         initial_threats,
+        log_dir,
+        log_key: key,
+        logger_options,
+        alerts,
+        drop_burst_per_min: config.daemon.drop_burst_per_min,
+        heartbeat_timeout_secs: config.daemon.heartbeat_timeout_secs,
+        memory_ring_events: config.daemon.memory_ring_events,
     })
 }
 
@@ -320,7 +352,7 @@ pub fn start(options: &RunOptions) -> Result<Daemon, DaemonError> {
 /// ends.
 ///
 /// `ProcessAttached` installs the Tor Browser bundle directory on the analyzer;
-/// `ProcessExited` clears it. A raw event is classified, decided and appended to
+/// `ProcessExited` leaves it unchanged. A raw event is classified, decided and appended to
 /// the audit log.
 pub async fn run_loop<S: EventSource>(
     daemon: Daemon,
@@ -337,6 +369,13 @@ pub async fn run_loop<S: EventSource>(
         mut threat_events,
         mut suppression_updates,
         mut suppression_events,
+        log_dir,
+        log_key,
+        logger_options,
+        alerts,
+        drop_burst_per_min,
+        heartbeat_timeout_secs,
+        memory_ring_events,
         ..
     } = daemon;
 
@@ -345,6 +384,23 @@ pub async fn run_loop<S: EventSource>(
     let mut threat_updates_open = true;
     let mut suppression_events_open = true;
     let mut suppression_updates_open = true;
+    let mut pending = VecDeque::new();
+    let ring_limit = memory_ring_events;
+    let recovery = LogRecovery {
+        log_dir,
+        key: log_key,
+        options: logger_options,
+        ring_limit,
+        alerts: alerts.clone(),
+    };
+    let heartbeat_timeout = Duration::from_secs(heartbeat_timeout_secs);
+    let mut last_heartbeat = Instant::now();
+    let mut heartbeat_outage = false;
+    let mut drop_alerted = false;
+    let mut next_event_id = logger.next_event_id();
+    let mut loss_window = VecDeque::<(Instant, u64)>::new();
+    let heartbeat_tick = tokio::time::interval(Duration::from_millis(100));
+    tokio::pin!(heartbeat_tick);
 
     loop {
         tokio::select! {
@@ -361,22 +417,33 @@ pub async fn run_loop<S: EventSource>(
                 }
                 Some(WatcherEvent::ProcessExited { pid }) => {
                     tracing::info!(pid, "Tor Browser exited");
-                    analyzer.set_context(AnalyzerContext::default());
                 }
                 None => watcher_open = false,
             },
             event = threat_events.recv(), if threat_events_open => match event {
                 Ok(ReloadEvent::Loaded(report)) => {
-                    logger.append(threat_list_loaded(&report))?;
+                    append_resilient(
+                        &mut logger,
+                        &mut pending,
+                        threat_list_loaded(&report),
+                        &recovery,
+                    )
+                    .await;
                     analyzer.set_threats(threat_watcher.current());
                 }
                 Ok(ReloadEvent::Rejected(rejected)) => {
                     tracing::warn!(error = %rejected.error, "threat list reload rejected");
-                    logger.append(LogRecord::ThreatListRejected {
-                        timestamp: Utc::now(),
-                        error: rejected.error,
-                        files: threat_files(&rejected.files),
-                    })?;
+                    append_resilient(
+                        &mut logger,
+                        &mut pending,
+                        LogRecord::ThreatListRejected {
+                            timestamp: Utc::now(),
+                            error: rejected.error,
+                            files: threat_files(&rejected.files),
+                        },
+                        &recovery,
+                    )
+                    .await;
                 }
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
                     tracing::warn!(skipped, "threat reload events lagged; resyncing");
@@ -406,22 +473,63 @@ pub async fn run_loop<S: EventSource>(
                 }
                 Err(broadcast::error::RecvError::Closed) => suppression_events_open = false,
             },
+            _ = heartbeat_tick.tick() => {
+                let now = Instant::now();
+                while loss_window.front().is_some_and(|(at, _)| now.duration_since(*at) >= Duration::from_secs(60)) {
+                    loss_window.pop_front();
+                }
+                if !heartbeat_outage && now.duration_since(last_heartbeat) >= heartbeat_timeout {
+                    heartbeat_outage = true;
+                    let record = LogRecord::HookHeartbeatLost { timestamp: Utc::now() };
+                    append_resilient(&mut logger, &mut pending, record, &recovery).await;
+                    let _ = alerts.send(DaemonAlert::HeartbeatLost {
+                        level: AlertLevel::High,
+                    });
+                }
+            }
             event = source.next() => match event {
                 Some(raw) => {
-                    let id = logger.next_event_id();
-                    let classified = analyzer.classify(id, raw).await?;
-                    let info = policy.decide(&classified, None);
-                    logger.append(LogRecord::Event(LogEntryBody {
-                        timestamp: Utc::now(),
-                        event: classified,
-                        decision: info.decision,
-                        extra_tags: info
-                            .extra_tags
-                            .iter_names()
-                            .map(|(name, _)| name.to_owned())
-                            .collect(),
-                        suppressed_by: info.suppressed_by,
-                    }))?;
+                    match raw.event_kind {
+                        EventKind::EventLoss { count } => {
+                            let now = Instant::now();
+                            loss_window.push_back((now, count));
+                            let total = loss_window.iter().fold(0u64, |sum, (_, n)| sum.saturating_add(*n));
+                            append_resilient(&mut logger, &mut pending, LogRecord::EventLoss { timestamp: Utc::now(), count }, &recovery).await;
+                            let _ = alerts.send(DaemonAlert::EventLoss { count });
+                            if total > drop_burst_per_min {
+                                if !drop_alerted {
+                                    drop_alerted = true;
+                                    let _ = alerts.send(DaemonAlert::DropBurst {
+                                        count: total,
+                                        level: AlertLevel::High,
+                                    });
+                                }
+                            } else {
+                                drop_alerted = false;
+                            }
+                        }
+                        EventKind::HookHeartbeat => {
+                            last_heartbeat = Instant::now();
+                            heartbeat_outage = false;
+                        }
+                        _ => {
+                            let id = next_event_id;
+                            next_event_id = next_event_id.saturating_add(1);
+                            let classified = analyzer.classify(id, raw).await?;
+                            let info = policy.decide(&classified, None);
+                            let body = LogEntryBody {
+                                timestamp: Utc::now(),
+                                event: classified,
+                                decision: info.decision,
+                                extra_tags: info.extra_tags.iter_names().map(|(name, _)| name.to_owned()).collect(),
+                                suppressed_by: info.suppressed_by,
+                            };
+                            if matches!(body.decision, Decision::Alert(_)) {
+                                let _ = alerts.send(DaemonAlert::Event(Box::new(body.clone())));
+                            }
+                            append_resilient(&mut logger, &mut pending, LogRecord::Event(body), &recovery).await;
+                        }
+                    }
                 }
                 None => break,
             },
@@ -429,6 +537,59 @@ pub async fn run_loop<S: EventSource>(
     }
 
     Ok(())
+}
+
+async fn append_resilient(
+    logger: &mut Logger,
+    pending: &mut VecDeque<LogRecord>,
+    record: LogRecord,
+    runtime: &LogRecovery,
+) {
+    if !pending.is_empty() {
+        pending.push_back(record);
+    } else if let Err(error) = logger.append(record.clone()) {
+        retain_bounded(pending, record, runtime.ring_limit);
+        let _ = runtime.alerts.send(DaemonAlert::LoggerFailure {
+            message: error.to_string(),
+        });
+    }
+    if pending.is_empty() {
+        return;
+    }
+    match Logger::open_dir(&runtime.log_dir, runtime.key.clone(), runtime.options) {
+        Ok((mut recovered, _)) => {
+            while let Some(item) = pending.pop_front() {
+                if let Err(error) = recovered.append(item.clone()) {
+                    retain_bounded(pending, item, runtime.ring_limit);
+                    let _ = runtime.alerts.send(DaemonAlert::LoggerFailure {
+                        message: error.to_string(),
+                    });
+                    break;
+                }
+            }
+            *logger = recovered;
+        }
+        Err(error) => {
+            let _ = runtime.alerts.send(DaemonAlert::LoggerFailure {
+                message: error.to_string(),
+            });
+        }
+    }
+}
+
+struct LogRecovery {
+    log_dir: PathBuf,
+    key: grabe_logger::Key,
+    options: LoggerOptions,
+    ring_limit: usize,
+    alerts: broadcast::Sender<DaemonAlert>,
+}
+
+fn retain_bounded(pending: &mut VecDeque<LogRecord>, record: LogRecord, limit: usize) {
+    if pending.len() == limit {
+        pending.pop_front();
+    }
+    pending.push_back(record);
 }
 
 fn threat_list_loaded(report: &LoadReport) -> LogRecord {

@@ -1,6 +1,9 @@
-use grabe_daemon::{EventSource, InitError, MockSource, RunOptions, init, start};
-use grabe_events::{EventKind, RawEvent};
+use grabe_daemon::{
+    DaemonAlert, EventSource, InitError, MockSource, RunOptions, init, run_loop, start,
+};
+use grabe_events::{AlertLevel, Decision, EventKind, RawEvent};
 use grabe_logger::{KEY_LEN, LogLine, LogRecord};
+use grabe_watcher::{ProcessAttached, WatcherEvent};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -189,4 +192,250 @@ fn mock_source_replays_jsonl_events() {
         assert_eq!(source.next().await, Some(second));
         assert_eq!(source.next().await, None);
     });
+}
+
+struct DelayedOnce(Option<RawEvent>);
+
+impl EventSource for DelayedOnce {
+    async fn next(&mut self) -> Option<RawEvent> {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        self.0.take()
+    }
+}
+
+struct DelayedEnd(tokio::time::Instant);
+
+impl EventSource for DelayedEnd {
+    async fn next(&mut self) -> Option<RawEvent> {
+        tokio::time::sleep_until(self.0).await;
+        None
+    }
+}
+
+#[test]
+fn allow_event_is_logged_without_alert() {
+    let fixture = Fixture::new();
+    let daemon = start(&fixture.options()).unwrap();
+    let mut alerts = daemon.subscribe_alerts();
+    let log_file = daemon.open_report().file.clone();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (watcher_tx, watcher_rx) = tokio::sync::mpsc::channel(4);
+        drop(watcher_tx);
+        let event = RawEvent::new(8, 1, 1000, 5, EventKind::FileWrite);
+        run_loop(daemon, DelayedOnce(Some(event)), watcher_rx)
+            .await
+            .unwrap();
+    });
+    let lines = read_log(&log_file);
+    assert!(lines.iter().any(|line| matches!(
+        &line.record,
+        LogRecord::Event(body) if body.decision == Decision::Allow
+    )));
+    assert!(matches!(
+        alerts.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty
+            | tokio::sync::broadcast::error::TryRecvError::Closed)
+    ));
+}
+
+#[test]
+fn heartbeat_meta_event_is_not_written_as_an_event() {
+    let fixture = Fixture::new();
+    let daemon = start(&fixture.options()).unwrap();
+    let log_file = daemon.open_report().file.clone();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (watcher_tx, watcher_rx) = tokio::sync::mpsc::channel(1);
+        drop(watcher_tx);
+        let events = vec![
+            RawEvent::new(0, 0, 0, 1, EventKind::EventLoss { count: 1 }),
+            RawEvent::new(0, 0, 0, 2, EventKind::HookHeartbeat),
+            RawEvent::new(8, 1, 1000, 3, EventKind::FileWrite),
+        ];
+        run_loop(daemon, MockSource::from_events(events), watcher_rx)
+            .await
+            .unwrap();
+    });
+    let lines = read_log(&log_file);
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| matches!(line.record, LogRecord::Event(_)))
+            .count(),
+        1
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|line| matches!(line.record, LogRecord::EventLoss { count: 1, .. }))
+    );
+}
+
+#[test]
+fn heartbeat_outage_is_logged_and_alerted_once() {
+    let fixture = Fixture::new();
+    fs::write(&fixture.config, "[daemon]\nheartbeat_timeout_secs = 1\n").unwrap();
+    let daemon = start(&fixture.options()).unwrap();
+    let mut alerts = daemon.subscribe_alerts();
+    let log_file = daemon.open_report().file.clone();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (watcher_tx, watcher_rx) = tokio::sync::mpsc::channel(1);
+        drop(watcher_tx);
+        run_loop(
+            daemon,
+            DelayedEnd(tokio::time::Instant::now() + std::time::Duration::from_millis(1250)),
+            watcher_rx,
+        )
+        .await
+        .unwrap();
+    });
+    assert_eq!(
+        read_log(&log_file)
+            .iter()
+            .filter(|line| matches!(line.record, LogRecord::HookHeartbeatLost { .. }))
+            .count(),
+        1
+    );
+    assert!(matches!(
+        alerts.try_recv(),
+        Ok(DaemonAlert::HeartbeatLost {
+            level: AlertLevel::High
+        })
+    ));
+    assert!(matches!(
+        alerts.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty
+            | tokio::sync::broadcast::error::TryRecvError::Closed)
+    ));
+}
+
+#[test]
+fn alert_decision_is_broadcast() {
+    let fixture = Fixture::new();
+    fs::write(
+        &fixture.config,
+        "[routing]\nallow_below = 0.1\ndetonate_up_to = 0.2\nlockdown_alert_above = 0.2\n",
+    )
+    .unwrap();
+    let daemon = start(&fixture.options()).unwrap();
+    let mut alerts = daemon.subscribe_alerts();
+    let log_file = daemon.open_report().file.clone();
+    let mut event = RawEvent::new(8, 1, 1000, 5, EventKind::ProcessSpawn);
+    event.set_exe_path("cmd");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (watcher_tx, watcher_rx) = tokio::sync::mpsc::channel(1);
+        drop(watcher_tx);
+        run_loop(daemon, DelayedOnce(Some(event)), watcher_rx)
+            .await
+            .unwrap();
+    });
+    assert!(
+        matches!(alerts.try_recv(), Ok(DaemonAlert::Event(body)) if matches!(body.decision, Decision::Alert(_)))
+    );
+    assert!(read_log(&log_file).iter().any(|line| matches!(
+        &line.record,
+        LogRecord::Event(body) if matches!(body.decision, Decision::Alert(_))
+    )));
+}
+
+#[test]
+fn event_loss_is_logged_and_drop_burst_alerts() {
+    let fixture = Fixture::new();
+    let daemon = start(&fixture.options()).unwrap();
+    let mut alerts = daemon.subscribe_alerts();
+    let log_file = daemon.open_report().file.clone();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (watcher_tx, watcher_rx) = tokio::sync::mpsc::channel(1);
+        drop(watcher_tx);
+        run_loop(
+            daemon,
+            MockSource::from_events(vec![RawEvent::new(
+                0,
+                0,
+                0,
+                5,
+                EventKind::EventLoss { count: 21 },
+            )]),
+            watcher_rx,
+        )
+        .await
+        .unwrap();
+    });
+    assert!(
+        read_log(&log_file)
+            .iter()
+            .any(|line| matches!(line.record, LogRecord::EventLoss { count: 21, .. }))
+    );
+    assert!(matches!(
+        alerts.try_recv(),
+        Ok(DaemonAlert::EventLoss { count: 21 })
+    ));
+    assert!(matches!(
+        alerts.try_recv(),
+        Ok(DaemonAlert::DropBurst {
+            count: 21,
+            level: AlertLevel::High
+        })
+    ));
+}
+
+#[test]
+fn process_exit_keeps_bundle_context_for_l1() {
+    let fixture = Fixture::new();
+    let daemon = start(&fixture.options()).unwrap();
+    let log_file = daemon.open_report().file.clone();
+    let bundle = fixture.root.path().join("bundle");
+    fs::create_dir(&bundle).unwrap();
+    let outside = fixture.root.path().join("outside.exe");
+    let mut event = RawEvent::new(8, 1, 1000, 5, EventKind::ProcessSpawn);
+    event.set_exe_path(outside.to_str().unwrap());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (watcher_tx, watcher_rx) = tokio::sync::mpsc::channel(4);
+        watcher_tx
+            .send(WatcherEvent::ProcessAttached(ProcessAttached {
+                pid: 8,
+                exe: bundle.join("browser.exe"),
+                bundle_dir: bundle,
+                version: None,
+                parsed_version: None,
+            }))
+            .await
+            .unwrap();
+        watcher_tx
+            .send(WatcherEvent::ProcessExited { pid: 8 })
+            .await
+            .unwrap();
+        drop(watcher_tx);
+        run_loop(daemon, DelayedOnce(Some(event)), watcher_rx)
+            .await
+            .unwrap();
+    });
+    let lines = read_log(&log_file);
+    assert!(lines.iter().any(|line| matches!(
+        &line.record,
+        LogRecord::Event(body) if body.event.score >= 0.3
+    )));
 }

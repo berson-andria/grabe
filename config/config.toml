@@ -29,3 +29,8 @@ max_detonations_per_min = 10
 rotate_hours = 24
 rotate_mb = 50
 retention_days = 30
+
+[daemon]
+drop_burst_per_min = 20
+heartbeat_timeout_secs = 5
+memory_ring_events = 4096

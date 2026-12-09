@@ -18,6 +18,8 @@ pub struct Config {
     pub sandbox: SandboxConfig,
     #[serde(default)]
     pub logger: LoggerConfig,
+    #[serde(default)]
+    pub daemon: DaemonConfig,
 }
 
 impl Config {
@@ -110,6 +112,14 @@ impl Config {
             return Err(ConfigError::Validation(
                 "logger.rotate_hours, logger.rotate_mb, and logger.retention_days must be greater than zero"
                     .to_owned(),
+            ));
+        }
+        if self.daemon.drop_burst_per_min == 0
+            || self.daemon.heartbeat_timeout_secs == 0
+            || self.daemon.memory_ring_events == 0
+        {
+            return Err(ConfigError::Validation(
+                "daemon.drop_burst_per_min, daemon.heartbeat_timeout_secs, and daemon.memory_ring_events must be greater than zero".to_owned(),
             ));
         }
         Ok(())
@@ -245,6 +255,24 @@ impl Default for LoggerConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DaemonConfig {
+    pub drop_burst_per_min: u64,
+    pub heartbeat_timeout_secs: u64,
+    pub memory_ring_events: usize,
+}
+
+impl Default for DaemonConfig {
+    fn default() -> Self {
+        Self {
+            drop_burst_per_min: 20,
+            heartbeat_timeout_secs: 5,
+            memory_ring_events: 4096,
+        }
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum ConfigError {
     #[error("failed to read config file {path}: {source}")]
@@ -294,6 +322,23 @@ mod tests {
     #[test]
     fn unknown_nested_key_is_rejected() {
         assert!(toml::from_str::<Config>("[routing]\nunknown = true").is_err());
+    }
+
+    #[test]
+    fn unknown_daemon_key_is_rejected() {
+        assert!(toml::from_str::<Config>("[daemon]\nunknown = true").is_err());
+    }
+
+    #[test]
+    fn daemon_zero_values_are_rejected() {
+        for (field, value) in [
+            ("drop_burst_per_min", "0"),
+            ("heartbeat_timeout_secs", "0"),
+            ("memory_ring_events", "0"),
+        ] {
+            let config: Config = toml::from_str(&format!("[daemon]\n{field} = {value}")).unwrap();
+            assert!(config.validate().is_err(), "{field}");
+        }
     }
 
     #[test]
