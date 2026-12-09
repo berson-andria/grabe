@@ -32,10 +32,11 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, SystemTime},
 };
 use thiserror::Error;
 use tokio::sync::{broadcast, mpsc, watch};
+use tokio::time::Instant;
 
 /// File name of the audit-log HMAC key inside the data directory.
 pub const KEY_FILE: &str = "audit.key";
@@ -229,6 +230,31 @@ pub enum DaemonAlert {
     LoggerFailure { message: String },
 }
 
+/// Append/reopen boundary for the daemon audit log.
+pub trait LogSink {
+    fn append(&mut self, record: LogRecord) -> Result<u64, LogError>;
+    fn reopen(&mut self) -> Result<(), LogError>;
+}
+
+struct LoggerSink {
+    logger: Logger,
+    log_dir: PathBuf,
+    key: grabe_logger::Key,
+    options: LoggerOptions,
+}
+
+impl LogSink for LoggerSink {
+    fn append(&mut self, record: LogRecord) -> Result<u64, LogError> {
+        self.logger.append(record)
+    }
+
+    fn reopen(&mut self) -> Result<(), LogError> {
+        let (logger, _) = Logger::open_dir(&self.log_dir, self.key.clone(), self.options)?;
+        self.logger = logger;
+        Ok(())
+    }
+}
+
 impl Daemon {
     /// The audit log opened by this run.
     pub fn open_report(&self) -> &OpenReport {
@@ -356,12 +382,34 @@ pub fn start(options: &RunOptions) -> Result<Daemon, DaemonError> {
 /// the audit log.
 pub async fn run_loop<S: EventSource>(
     daemon: Daemon,
+    source: S,
+    watcher_events: mpsc::Receiver<WatcherEvent>,
+) -> Result<(), DaemonError> {
+    run_loop_inner(daemon, source, watcher_events, None).await
+}
+
+/// Run the event loop with an injected audit-log sink.
+///
+/// This is primarily useful for exercising write and recovery failures without
+/// relying on filesystem timing or disk state.
+pub async fn run_loop_with_sink<S: EventSource, L: LogSink + 'static>(
+    daemon: Daemon,
+    source: S,
+    watcher_events: mpsc::Receiver<WatcherEvent>,
+    sink: L,
+) -> Result<(), DaemonError> {
+    run_loop_inner(daemon, source, watcher_events, Some(Box::new(sink))).await
+}
+
+async fn run_loop_inner<S: EventSource>(
+    daemon: Daemon,
     mut source: S,
     mut watcher_events: mpsc::Receiver<WatcherEvent>,
+    injected_sink: Option<Box<dyn LogSink>>,
 ) -> Result<(), DaemonError> {
     let Daemon {
         mut analyzer,
-        mut logger,
+        logger,
         mut policy,
         threat_watcher,
         suppression_watcher,
@@ -386,18 +434,26 @@ pub async fn run_loop<S: EventSource>(
     let mut suppression_updates_open = true;
     let mut pending = VecDeque::new();
     let ring_limit = memory_ring_events;
-    let recovery = LogRecovery {
-        log_dir,
-        key: log_key,
-        options: logger_options,
+    let mut next_event_id = logger.next_event_id();
+    let mut sink: Box<dyn LogSink> = injected_sink.unwrap_or_else(|| {
+        Box::new(LoggerSink {
+            logger,
+            log_dir,
+            key: log_key,
+            options: logger_options,
+        })
+    });
+    let mut recovery = LogRecovery {
         ring_limit,
         alerts: alerts.clone(),
+        dropped: 0,
     };
     let heartbeat_timeout = Duration::from_secs(heartbeat_timeout_secs);
-    let mut last_heartbeat = Instant::now();
+    let expects_heartbeat = source.expects_heartbeat();
+    let mut last_heartbeat = expects_heartbeat.then(Instant::now);
     let mut heartbeat_outage = false;
+    let mut log_outage = false;
     let mut drop_alerted = false;
-    let mut next_event_id = logger.next_event_id();
     let mut loss_window = VecDeque::<(Instant, u64)>::new();
     let heartbeat_tick = tokio::time::interval(Duration::from_millis(100));
     tokio::pin!(heartbeat_tick);
@@ -423,10 +479,11 @@ pub async fn run_loop<S: EventSource>(
             event = threat_events.recv(), if threat_events_open => match event {
                 Ok(ReloadEvent::Loaded(report)) => {
                     append_resilient(
-                        &mut logger,
+                        sink.as_mut(),
                         &mut pending,
                         threat_list_loaded(&report),
-                        &recovery,
+                        &mut recovery,
+                        &mut log_outage,
                     )
                     .await;
                     analyzer.set_threats(threat_watcher.current());
@@ -434,14 +491,15 @@ pub async fn run_loop<S: EventSource>(
                 Ok(ReloadEvent::Rejected(rejected)) => {
                     tracing::warn!(error = %rejected.error, "threat list reload rejected");
                     append_resilient(
-                        &mut logger,
+                        sink.as_mut(),
                         &mut pending,
                         LogRecord::ThreatListRejected {
                             timestamp: Utc::now(),
                             error: rejected.error,
                             files: threat_files(&rejected.files),
                         },
-                        &recovery,
+                        &mut recovery,
+                        &mut log_outage,
                     )
                     .await;
                 }
@@ -478,10 +536,13 @@ pub async fn run_loop<S: EventSource>(
                 while loss_window.front().is_some_and(|(at, _)| now.duration_since(*at) >= Duration::from_secs(60)) {
                     loss_window.pop_front();
                 }
-                if !heartbeat_outage && now.duration_since(last_heartbeat) >= heartbeat_timeout {
+                if expects_heartbeat
+                    && !heartbeat_outage
+                    && last_heartbeat.is_some_and(|last| now.duration_since(last) >= heartbeat_timeout)
+                {
                     heartbeat_outage = true;
                     let record = LogRecord::HookHeartbeatLost { timestamp: Utc::now() };
-                    append_resilient(&mut logger, &mut pending, record, &recovery).await;
+                    append_resilient(sink.as_mut(), &mut pending, record, &mut recovery, &mut log_outage).await;
                     let _ = alerts.send(DaemonAlert::HeartbeatLost {
                         level: AlertLevel::High,
                     });
@@ -494,7 +555,7 @@ pub async fn run_loop<S: EventSource>(
                             let now = Instant::now();
                             loss_window.push_back((now, count));
                             let total = loss_window.iter().fold(0u64, |sum, (_, n)| sum.saturating_add(*n));
-                            append_resilient(&mut logger, &mut pending, LogRecord::EventLoss { timestamp: Utc::now(), count }, &recovery).await;
+                            append_resilient(sink.as_mut(), &mut pending, LogRecord::EventLoss { timestamp: Utc::now(), count }, &mut recovery, &mut log_outage).await;
                             let _ = alerts.send(DaemonAlert::EventLoss { count });
                             if total > drop_burst_per_min {
                                 if !drop_alerted {
@@ -509,7 +570,7 @@ pub async fn run_loop<S: EventSource>(
                             }
                         }
                         EventKind::HookHeartbeat => {
-                            last_heartbeat = Instant::now();
+                            last_heartbeat = Some(Instant::now());
                             heartbeat_outage = false;
                         }
                         _ => {
@@ -527,7 +588,7 @@ pub async fn run_loop<S: EventSource>(
                             if matches!(body.decision, Decision::Alert(_)) {
                                 let _ = alerts.send(DaemonAlert::Event(Box::new(body.clone())));
                             }
-                            append_resilient(&mut logger, &mut pending, LogRecord::Event(body), &recovery).await;
+                            append_resilient(sink.as_mut(), &mut pending, LogRecord::Event(body), &mut recovery, &mut log_outage).await;
                         }
                     }
                 }
@@ -540,56 +601,83 @@ pub async fn run_loop<S: EventSource>(
 }
 
 async fn append_resilient(
-    logger: &mut Logger,
+    logger: &mut dyn LogSink,
     pending: &mut VecDeque<LogRecord>,
     record: LogRecord,
-    runtime: &LogRecovery,
+    runtime: &mut LogRecovery,
+    outage: &mut bool,
 ) {
     if !pending.is_empty() {
-        pending.push_back(record);
-    } else if let Err(error) = logger.append(record.clone()) {
-        retain_bounded(pending, record, runtime.ring_limit);
-        let _ = runtime.alerts.send(DaemonAlert::LoggerFailure {
-            message: error.to_string(),
-        });
-    }
-    if pending.is_empty() {
-        return;
-    }
-    match Logger::open_dir(&runtime.log_dir, runtime.key.clone(), runtime.options) {
-        Ok((mut recovered, _)) => {
-            while let Some(item) = pending.pop_front() {
-                if let Err(error) = recovered.append(item.clone()) {
-                    retain_bounded(pending, item, runtime.ring_limit);
-                    let _ = runtime.alerts.send(DaemonAlert::LoggerFailure {
-                        message: error.to_string(),
-                    });
-                    break;
-                }
-            }
-            *logger = recovered;
+        if retain_bounded(pending, record, runtime.ring_limit) {
+            runtime.dropped = runtime.dropped.saturating_add(1);
         }
-        Err(error) => {
+    } else if let Err(error) = logger.append(record.clone()) {
+        if retain_bounded(pending, record, runtime.ring_limit) {
+            runtime.dropped = runtime.dropped.saturating_add(1);
+        }
+        if !*outage {
+            *outage = true;
             let _ = runtime.alerts.send(DaemonAlert::LoggerFailure {
                 message: error.to_string(),
             });
         }
     }
+    if pending.is_empty() {
+        return;
+    }
+    match logger.reopen() {
+        Ok(()) => {
+            while let Some(item) = pending.pop_front() {
+                if let Err(error) = logger.append(item.clone()) {
+                    if retain_bounded(pending, item, runtime.ring_limit) {
+                        runtime.dropped = runtime.dropped.saturating_add(1);
+                    }
+                    if !*outage {
+                        *outage = true;
+                        let _ = runtime.alerts.send(DaemonAlert::LoggerFailure {
+                            message: error.to_string(),
+                        });
+                    }
+                    break;
+                }
+            }
+            if pending.is_empty() && runtime.dropped > 0 {
+                let loss = LogRecord::EventLoss {
+                    timestamp: Utc::now(),
+                    count: runtime.dropped,
+                };
+                if logger.append(loss).is_ok() {
+                    runtime.dropped = 0;
+                }
+            }
+            if pending.is_empty() && runtime.dropped == 0 {
+                *outage = false;
+            }
+        }
+        Err(error) => {
+            if !*outage {
+                *outage = true;
+                let _ = runtime.alerts.send(DaemonAlert::LoggerFailure {
+                    message: error.to_string(),
+                });
+            }
+        }
+    }
 }
 
 struct LogRecovery {
-    log_dir: PathBuf,
-    key: grabe_logger::Key,
-    options: LoggerOptions,
     ring_limit: usize,
     alerts: broadcast::Sender<DaemonAlert>,
+    dropped: u64,
 }
 
-fn retain_bounded(pending: &mut VecDeque<LogRecord>, record: LogRecord, limit: usize) {
-    if pending.len() == limit {
+fn retain_bounded(pending: &mut VecDeque<LogRecord>, record: LogRecord, limit: usize) -> bool {
+    let dropped = pending.len() == limit;
+    if dropped {
         pending.pop_front();
     }
     pending.push_back(record);
+    dropped
 }
 
 fn threat_list_loaded(report: &LoadReport) -> LogRecord {
@@ -627,6 +715,11 @@ fn previous_run_gap(file: &Path) -> u64 {
 /// in tests.
 pub trait EventSource {
     fn next(&mut self) -> impl Future<Output = Option<RawEvent>> + Send;
+
+    /// Whether this source is expected to report `HookHeartbeat` events.
+    fn expects_heartbeat(&self) -> bool {
+        false
+    }
 }
 
 /// An [`EventSource`] with no events. The production loop uses it until an
@@ -636,6 +729,10 @@ pub struct PendingSource;
 impl EventSource for PendingSource {
     async fn next(&mut self) -> Option<RawEvent> {
         std::future::pending().await
+    }
+
+    fn expects_heartbeat(&self) -> bool {
+        false
     }
 }
 
@@ -695,5 +792,9 @@ impl MockSource {
 impl EventSource for MockSource {
     async fn next(&mut self) -> Option<RawEvent> {
         self.events.next()
+    }
+
+    fn expects_heartbeat(&self) -> bool {
+        false
     }
 }

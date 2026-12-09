@@ -210,6 +210,10 @@ impl EventSource for DelayedEnd {
         tokio::time::sleep_until(self.0).await;
         None
     }
+
+    fn expects_heartbeat(&self) -> bool {
+        true
+    }
 }
 
 #[test]
@@ -278,28 +282,22 @@ fn heartbeat_meta_event_is_not_written_as_an_event() {
     );
 }
 
-#[test]
-fn heartbeat_outage_is_logged_and_alerted_once() {
+#[tokio::test(start_paused = true)]
+async fn heartbeat_outage_is_logged_and_alerted_once() {
     let fixture = Fixture::new();
     fs::write(&fixture.config, "[daemon]\nheartbeat_timeout_secs = 1\n").unwrap();
     let daemon = start(&fixture.options()).unwrap();
     let mut alerts = daemon.subscribe_alerts();
     let log_file = daemon.open_report().file.clone();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    runtime.block_on(async {
-        let (watcher_tx, watcher_rx) = tokio::sync::mpsc::channel(1);
-        drop(watcher_tx);
-        run_loop(
-            daemon,
-            DelayedEnd(tokio::time::Instant::now() + std::time::Duration::from_millis(1250)),
-            watcher_rx,
-        )
-        .await
-        .unwrap();
-    });
+    let (watcher_tx, watcher_rx) = tokio::sync::mpsc::channel(1);
+    drop(watcher_tx);
+    run_loop(
+        daemon,
+        DelayedEnd(tokio::time::Instant::now() + std::time::Duration::from_millis(1250)),
+        watcher_rx,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         read_log(&log_file)
             .iter()
