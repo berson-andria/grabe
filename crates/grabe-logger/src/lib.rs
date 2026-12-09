@@ -381,6 +381,11 @@ pub struct Logger {
 }
 
 impl Logger {
+    /// Flush any buffered audit-log data to the operating system.
+    pub fn flush(&mut self) -> Result<(), LogError> {
+        self.file.flush().map_err(LogError::Io)
+    }
+
     /// Create a logger writing to `file`, starting a new chain at sequence 1
     /// with the default all-zero anchor.
     ///

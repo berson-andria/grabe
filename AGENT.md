@@ -18,3 +18,9 @@
 - Do not touch crates other than the ones named in the task. Exception: a new
   tunable value goes into grabe-config (that key only, with default,
   validation and tests). Mention it in the report.
+- Work through numbered items in order. Finish each one completely, with its
+  tests, before starting the next. If you cannot finish all of them, stop
+  after a COMPLETE item and list what is left. Never report a task as done if
+  any requested test or item is missing.
+- End every report with a checklist: each numbered item marked DONE or NOT
+  DONE, followed by the real output of fmt, clippy, test and check --workspace.

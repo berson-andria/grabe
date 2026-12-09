@@ -1,8 +1,9 @@
 use grabe_daemon::{
-    DaemonAlert, EventSource, InitError, MockSource, RunOptions, init, run_loop, start,
+    DaemonAlert, DataPaths, EventSource, InitError, MockSource, RunOptions, init, run_loop,
+    run_loop_with_shutdown, start,
 };
 use grabe_events::{AlertLevel, Decision, EventKind, RawEvent};
-use grabe_logger::{KEY_LEN, LogLine, LogRecord};
+use grabe_logger::{KEY_LEN, LogLine, LogRecord, load_key, verify_dir};
 use grabe_watcher::{ProcessAttached, WatcherEvent};
 use std::collections::HashMap;
 use std::fs;
@@ -59,6 +60,7 @@ impl Fixture {
             config: self.config.clone(),
             threats: self.threats.clone(),
             data_dir: self.data_dir.clone(),
+            debug_all: false,
         }
     }
 }
@@ -70,6 +72,47 @@ fn read_log(path: &Path) -> Vec<LogLine> {
         .filter(|line| !line.trim().is_empty())
         .map(|line| serde_json::from_str(line).unwrap())
         .collect()
+}
+
+#[test]
+fn shutdown_drains_mock_events_and_leaves_a_valid_log() {
+    let fixture = Fixture::new();
+    let daemon = start(&fixture.options()).unwrap();
+    let (watcher_tx, watcher_rx) = tokio::sync::mpsc::channel(1);
+    drop(watcher_tx);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    shutdown_tx.send(()).unwrap();
+    let events = (1..=5)
+        .map(|id| RawEvent::new(20 + id, 1, 1000, id as u64, EventKind::FileWrite))
+        .collect();
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        run_loop_with_shutdown(
+            daemon,
+            MockSource::from_events(events),
+            watcher_rx,
+            async move {
+                let _ = shutdown_rx.await;
+            },
+        )
+        .await
+        .unwrap();
+    });
+
+    let paths = DataPaths::new(&fixture.data_dir);
+    let report = verify_dir(&paths.log_dir(), &load_key(&paths.key_path()).unwrap()).unwrap();
+    assert!(report.ok, "{report:?}");
+    assert_eq!(
+        read_log(&report.per_file.last().unwrap().path)
+            .iter()
+            .filter(|line| matches!(line.record, LogRecord::Event(_)))
+            .count(),
+        5
+    );
 }
 
 #[test]
@@ -101,6 +144,7 @@ fn startup_with_missing_threats_dir_fails_clearly() {
         config: fixture.config.clone(),
         threats: missing.clone(),
         data_dir: fixture.data_dir.clone(),
+        debug_all: false,
     })
     .err()
     .expect("startup must fail when the threat directory is missing");
@@ -244,6 +288,34 @@ fn allow_event_is_logged_without_alert() {
         Err(tokio::sync::broadcast::error::TryRecvError::Empty
             | tokio::sync::broadcast::error::TryRecvError::Closed)
     ));
+}
+
+#[test]
+fn debug_mode_events_are_marked_in_extra_tags() {
+    let fixture = Fixture::new();
+    let mut options = fixture.options();
+    options.debug_all = true;
+    let daemon = start(&options).unwrap();
+    let log_file = daemon.open_report().file.clone();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (watcher_tx, watcher_rx) = tokio::sync::mpsc::channel(4);
+        drop(watcher_tx);
+        run_loop(
+            daemon,
+            DelayedOnce(Some(RawEvent::new(8, 1, 1000, 5, EventKind::FileWrite))),
+            watcher_rx,
+        )
+        .await
+        .unwrap();
+    });
+    assert!(read_log(&log_file).iter().any(|line| matches!(
+        &line.record,
+        LogRecord::Event(body) if body.extra_tags.iter().any(|tag| tag == "debug_mode")
+    )));
 }
 
 #[test]

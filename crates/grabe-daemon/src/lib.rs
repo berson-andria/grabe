@@ -155,11 +155,20 @@ pub struct RunOptions {
     pub config: PathBuf,
     pub threats: PathBuf,
     pub data_dir: PathBuf,
+    pub debug_all: bool,
 }
 
 /// Errors raised during startup and while handling an event.
 #[derive(Debug, Error)]
 pub enum DaemonError {
+    #[cfg(windows)]
+    #[error(
+        "Windows ETW monitoring requires Administrator access; run grabe-daemon from an elevated terminal"
+    )]
+    MonitorAdministratorRequired,
+    #[cfg(windows)]
+    #[error("failed to start Windows ETW monitor: {0}")]
+    Monitor(#[from] grabe_interceptor_win::MonitorError),
     #[error("failed to load configuration {path}: {source}")]
     Config {
         path: PathBuf,
@@ -217,6 +226,7 @@ pub struct Daemon {
     drop_burst_per_min: u64,
     heartbeat_timeout_secs: u64,
     memory_ring_events: usize,
+    debug_all: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -232,6 +242,9 @@ pub enum DaemonAlert {
 pub trait LogSink {
     fn append(&mut self, record: LogRecord) -> Result<u64, LogError>;
     fn reopen(&mut self) -> Result<(), LogError>;
+    fn flush(&mut self) -> Result<(), LogError> {
+        Ok(())
+    }
 }
 
 struct LoggerSink {
@@ -250,6 +263,10 @@ impl LogSink for LoggerSink {
         let (logger, _) = Logger::open_dir(&self.log_dir, self.key.clone(), self.options)?;
         self.logger = logger;
         Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), LogError> {
+        self.logger.flush()
     }
 }
 
@@ -369,6 +386,7 @@ pub fn start(options: &RunOptions) -> Result<Daemon, DaemonError> {
         drop_burst_per_min: config.daemon.drop_burst_per_min,
         heartbeat_timeout_secs: config.daemon.heartbeat_timeout_secs,
         memory_ring_events: config.daemon.memory_ring_events,
+        debug_all: options.debug_all,
     })
 }
 
@@ -383,7 +401,26 @@ pub async fn run_loop<S: EventSource>(
     source: S,
     watcher_events: mpsc::Receiver<WatcherEvent>,
 ) -> Result<(), DaemonError> {
-    run_loop_inner(daemon, source, watcher_events, None).await
+    run_loop_inner(
+        daemon,
+        source,
+        watcher_events,
+        None,
+        std::future::pending(),
+        false,
+    )
+    .await
+}
+
+/// Run the event loop with an injected shutdown signal. On shutdown, stop the
+/// source, drain events it already queued, and flush the audit log.
+pub async fn run_loop_with_shutdown<S: EventSource, F: Future<Output = ()> + Send>(
+    daemon: Daemon,
+    source: S,
+    watcher_events: mpsc::Receiver<WatcherEvent>,
+    shutdown: F,
+) -> Result<(), DaemonError> {
+    run_loop_inner(daemon, source, watcher_events, None, shutdown, true).await
 }
 
 /// Run the event loop with an injected audit-log sink.
@@ -396,14 +433,24 @@ pub async fn run_loop_with_sink<S: EventSource, L: LogSink + 'static>(
     watcher_events: mpsc::Receiver<WatcherEvent>,
     sink: L,
 ) -> Result<(), DaemonError> {
-    run_loop_inner(daemon, source, watcher_events, Some(Box::new(sink))).await
+    run_loop_inner(
+        daemon,
+        source,
+        watcher_events,
+        Some(Box::new(sink)),
+        std::future::pending(),
+        false,
+    )
+    .await
 }
 
-async fn run_loop_inner<S: EventSource>(
+async fn run_loop_inner<S: EventSource, F: Future<Output = ()> + Send>(
     daemon: Daemon,
     mut source: S,
     mut watcher_events: mpsc::Receiver<WatcherEvent>,
     injected_sink: Option<Box<dyn LogSink>>,
+    shutdown: F,
+    shutdown_enabled: bool,
 ) -> Result<(), DaemonError> {
     let Daemon {
         mut analyzer,
@@ -422,6 +469,7 @@ async fn run_loop_inner<S: EventSource>(
         drop_burst_per_min,
         heartbeat_timeout_secs,
         memory_ring_events,
+        debug_all,
         ..
     } = daemon;
 
@@ -455,10 +503,17 @@ async fn run_loop_inner<S: EventSource>(
     let mut loss_window = VecDeque::<(Instant, u64)>::new();
     let heartbeat_tick = tokio::time::interval(Duration::from_millis(100));
     tokio::pin!(heartbeat_tick);
+    tokio::pin!(shutdown);
+    let mut shutdown_requested = false;
 
     loop {
         tokio::select! {
-            event = watcher_events.recv(), if watcher_open => match event {
+            biased;
+            _ = &mut shutdown, if shutdown_enabled && !shutdown_requested => {
+                shutdown_requested = true;
+                source.stop()?;
+            },
+            event = watcher_events.recv(), if watcher_open && !shutdown_requested => match event {
                 Some(WatcherEvent::ProcessAttached(attached)) => {
                     tracing::info!(
                         pid = attached.pid,
@@ -468,13 +523,17 @@ async fn run_loop_inner<S: EventSource>(
                     analyzer.set_context(AnalyzerContext {
                         bundle_dir: Some(attached.bundle_dir),
                     });
+                    #[cfg(windows)]
+                    source.process_attached(attached.pid)?;
                 }
                 Some(WatcherEvent::ProcessExited { pid }) => {
                     tracing::info!(pid, "Tor Browser exited");
+                    #[cfg(windows)]
+                    source.process_exited(pid);
                 }
                 None => watcher_open = false,
             },
-            event = threat_events.recv(), if threat_events_open => match event {
+            event = threat_events.recv(), if threat_events_open && !shutdown_requested => match event {
                 Ok(ReloadEvent::Loaded(report)) => {
                     append_resilient(
                         sink.as_mut(),
@@ -507,15 +566,15 @@ async fn run_loop_inner<S: EventSource>(
                 }
                 Err(broadcast::error::RecvError::Closed) => threat_events_open = false,
             },
-            changed = threat_updates.changed(), if threat_updates_open => match changed {
+            changed = threat_updates.changed(), if threat_updates_open && !shutdown_requested => match changed {
                 Ok(()) => analyzer.set_threats(threat_watcher.current()),
                 Err(_) => threat_updates_open = false,
             },
-            changed = suppression_updates.changed(), if suppression_updates_open => match changed {
+            changed = suppression_updates.changed(), if suppression_updates_open && !shutdown_requested => match changed {
                 Ok(()) => policy.set_suppressions(suppression_watcher.current()),
                 Err(_) => suppression_updates_open = false,
             },
-            event = suppression_events.recv(), if suppression_events_open => match event {
+            event = suppression_events.recv(), if suppression_events_open && !shutdown_requested => match event {
                 Ok(SuppressionReloadEvent::Loaded(report)) => tracing::info!(
                     loaded = report.loaded,
                     expired_pruned = report.expired_pruned,
@@ -529,7 +588,7 @@ async fn run_loop_inner<S: EventSource>(
                 }
                 Err(broadcast::error::RecvError::Closed) => suppression_events_open = false,
             },
-            _ = heartbeat_tick.tick() => {
+            _ = heartbeat_tick.tick(), if !shutdown_requested => {
                 let now = Instant::now();
                 while loss_window.front().is_some_and(|(at, _)| now.duration_since(*at) >= Duration::from_secs(60)) {
                     loss_window.pop_front();
@@ -580,7 +639,13 @@ async fn run_loop_inner<S: EventSource>(
                                 timestamp: Utc::now(),
                                 event: classified,
                                 decision: info.decision,
-                                extra_tags: info.extra_tags.iter_names().map(|(name, _)| name.to_owned()).collect(),
+                                extra_tags: {
+                                    let mut tags: Vec<String> = info.extra_tags.iter_names().map(|(name, _)| name.to_owned()).collect();
+                                    if debug_all {
+                                        tags.push("debug_mode".to_owned());
+                                    }
+                                    tags
+                                },
                                 suppressed_by: info.suppressed_by,
                             };
                             if matches!(body.decision, Decision::Alert(_)) {
@@ -595,6 +660,7 @@ async fn run_loop_inner<S: EventSource>(
         }
     }
 
+    sink.flush()?;
     Ok(())
 }
 
@@ -627,7 +693,7 @@ async fn append_resilient(
         Ok(()) => {
             while let Some(item) = pending.pop_front() {
                 if let Err(error) = logger.append(item.clone()) {
-                    if retain_bounded(pending, item, runtime.ring_limit) {
+                    if retain_front_bounded(pending, item, runtime.ring_limit) {
                         runtime.dropped = runtime.dropped.saturating_add(1);
                     }
                     if !*outage {
@@ -678,6 +744,19 @@ fn retain_bounded(pending: &mut VecDeque<LogRecord>, record: LogRecord, limit: u
     dropped
 }
 
+fn retain_front_bounded(
+    pending: &mut VecDeque<LogRecord>,
+    record: LogRecord,
+    limit: usize,
+) -> bool {
+    let dropped = pending.len() == limit;
+    if dropped {
+        pending.pop_back();
+    }
+    pending.push_front(record);
+    dropped
+}
+
 fn threat_list_loaded(report: &LoadReport) -> LogRecord {
     LogRecord::ThreatListLoaded {
         timestamp: Utc::now(),
@@ -714,19 +793,230 @@ fn previous_run_gap(file: &Path) -> u64 {
 pub trait EventSource {
     fn next(&mut self) -> impl Future<Output = Option<RawEvent>> + Send;
 
+    #[cfg(windows)]
+    fn process_attached(&mut self, _pid: u32) -> Result<(), DaemonError> {
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn process_exited(&mut self, _pid: u32) {}
+
     /// Whether this source is expected to report `HookHeartbeat` events.
     fn expects_heartbeat(&self) -> bool {
         false
+    }
+
+    /// Stop the underlying event producer while allowing already queued events
+    /// to be drained by subsequent calls to [`EventSource::next`].
+    fn stop(&mut self) -> Result<(), DaemonError> {
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+mod windows_monitor {
+    use super::{DaemonError, EventSource};
+    use grabe_events::RawEvent;
+    use grabe_interceptor_win::{EtwMonitor, MonitorConfig, MonitorError};
+    use std::collections::VecDeque;
+    use tokio::sync::mpsc;
+
+    pub struct MonitorHandle {
+        receiver: mpsc::Receiver<RawEvent>,
+        stop: Box<dyn FnMut() -> Result<(), MonitorError> + Send>,
+    }
+
+    impl MonitorHandle {
+        fn from_etw(mut monitor: EtwMonitor) -> Self {
+            let (_sender, closed_receiver) = mpsc::channel(1);
+            let receiver = std::mem::replace(&mut monitor.events, closed_receiver);
+            Self {
+                receiver,
+                stop: Box::new(move || monitor.stop()),
+            }
+        }
+
+        pub fn from_receiver(
+            receiver: mpsc::Receiver<RawEvent>,
+            stop: impl FnMut() -> Result<(), MonitorError> + Send + 'static,
+        ) -> Self {
+            Self {
+                receiver,
+                stop: Box::new(stop),
+            }
+        }
+
+        fn stop(&mut self) -> Result<(), MonitorError> {
+            (self.stop)()
+        }
+    }
+
+    pub trait MonitorFactory: Send + Sync {
+        fn start(&self, cfg: MonitorConfig) -> Result<MonitorHandle, MonitorError>;
+    }
+
+    #[derive(Default)]
+    pub struct EtwMonitorFactory;
+
+    impl MonitorFactory for EtwMonitorFactory {
+        fn start(&self, cfg: MonitorConfig) -> Result<MonitorHandle, MonitorError> {
+            EtwMonitor::start(cfg).map(MonitorHandle::from_etw)
+        }
+    }
+
+    pub struct MonitorEventSource<F> {
+        factory: F,
+        monitor: Option<MonitorHandle>,
+        roots: VecDeque<u32>,
+        debug_all: bool,
+    }
+
+    impl<F: MonitorFactory> MonitorEventSource<F> {
+        pub fn new(factory: F, debug_all: bool) -> Self {
+            Self {
+                factory,
+                monitor: None,
+                roots: VecDeque::new(),
+                debug_all,
+            }
+        }
+
+        fn start(&mut self) -> Result<(), DaemonError> {
+            let cfg = MonitorConfig {
+                root_pids: self.roots.iter().copied().collect(),
+                debug_all: self.debug_all,
+            };
+            self.monitor = Some(self.factory.start(cfg).map_err(|error| match error {
+                MonitorError::AdministratorRequired => DaemonError::MonitorAdministratorRequired,
+                other => DaemonError::Monitor(other),
+            })?);
+            Ok(())
+        }
+    }
+
+    impl<F: MonitorFactory> EventSource for MonitorEventSource<F> {
+        async fn next(&mut self) -> Option<RawEvent> {
+            match self.monitor.as_mut() {
+                Some(monitor) => monitor.receiver.recv().await,
+                None => std::future::pending().await,
+            }
+        }
+
+        fn process_attached(&mut self, pid: u32) -> Result<(), DaemonError> {
+            if self.roots.contains(&pid) {
+                return Ok(());
+            }
+            self.roots.push_front(pid);
+            self.roots.truncate(16);
+            if let Some(mut old) = self.monitor.take() {
+                old.stop()?;
+            }
+            self.start()
+        }
+
+        fn process_exited(&mut self, _pid: u32) {}
+
+        fn expects_heartbeat(&self) -> bool {
+            true
+        }
+
+        fn stop(&mut self) -> Result<(), DaemonError> {
+            if let Some(monitor) = self.monitor.as_mut() {
+                monitor.stop()?;
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg(windows)]
+pub use windows_monitor::{EtwMonitorFactory, MonitorEventSource, MonitorFactory, MonitorHandle};
+
+#[cfg(all(windows, test))]
+mod windows_monitor_tests {
+    use super::*;
+    use grabe_interceptor_win::{MonitorConfig, MonitorError};
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::mpsc;
+
+    #[derive(Clone, Default)]
+    struct MockFactory {
+        configs: Arc<Mutex<Vec<(Vec<u32>, bool)>>>,
+        stops: Arc<Mutex<usize>>,
+        fail: bool,
+    }
+
+    impl MonitorFactory for MockFactory {
+        fn start(&self, cfg: MonitorConfig) -> Result<MonitorHandle, MonitorError> {
+            if self.fail {
+                return Err(MonitorError::AdministratorRequired);
+            }
+            self.configs
+                .lock()
+                .unwrap()
+                .push((cfg.root_pids, cfg.debug_all));
+            let (_tx, rx) = mpsc::channel(1);
+            let stops = Arc::clone(&self.stops);
+            Ok(MonitorHandle::from_receiver(rx, move || {
+                *stops.lock().unwrap() += 1;
+                Ok(())
+            }))
+        }
+    }
+
+    #[test]
+    fn starts_and_restarts_only_on_distinct_attaches_and_never_stops_on_exit() {
+        let factory = MockFactory::default();
+        let configs = Arc::clone(&factory.configs);
+        let stops = Arc::clone(&factory.stops);
+        let mut source = MonitorEventSource::new(factory, true);
+        assert!(configs.lock().unwrap().is_empty());
+        source.process_attached(10).unwrap();
+        assert_eq!(*configs.lock().unwrap(), vec![(vec![10], true)]);
+        source.process_attached(20).unwrap();
+        assert_eq!(
+            *configs.lock().unwrap(),
+            vec![(vec![10], true), (vec![20, 10], true)]
+        );
+        assert_eq!(*stops.lock().unwrap(), 1);
+        source.process_exited(20);
+        assert_eq!(*stops.lock().unwrap(), 1);
+        assert!(source.expects_heartbeat());
+    }
+
+    #[test]
+    fn root_history_keeps_the_newest_sixteen_pids() {
+        let factory = MockFactory::default();
+        let configs = Arc::clone(&factory.configs);
+        let mut source = MonitorEventSource::new(factory, false);
+        for pid in 1..=17 {
+            source.process_attached(pid).unwrap();
+        }
+        assert_eq!(
+            configs.lock().unwrap().last().unwrap(),
+            &((2..=17).rev().collect::<Vec<_>>(), false)
+        );
+    }
+
+    #[test]
+    fn administrator_failure_is_clear_and_does_not_panic() {
+        let mut source = MonitorEventSource::new(
+            MockFactory {
+                fail: true,
+                ..Default::default()
+            },
+            false,
+        );
+        let error = source.process_attached(10).unwrap_err();
+        assert!(error.to_string().contains("elevated terminal"));
     }
 }
 
 /// An [`EventSource`] with no events. The production loop uses it until an
 /// interceptor is wired in.
 /// Linux placeholder while the Linux interceptor is not wired yet.
-#[cfg(not(windows))]
 pub struct PendingSource;
 
-#[cfg(not(windows))]
 impl EventSource for PendingSource {
     async fn next(&mut self) -> Option<RawEvent> {
         std::future::pending().await
