@@ -2,7 +2,7 @@
 
 mod scope;
 
-pub use etw::{EtwMonitor, MonitorConfig, MonitorError};
+pub use etw::{EtwMonitor, MonitorConfig, MonitorError, MonitorStats, MonitorStatsHandle};
 mod etw;
 
 use grabe_events::{EventKind, RawEvent};

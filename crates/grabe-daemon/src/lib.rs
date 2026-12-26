@@ -510,6 +510,8 @@ async fn run_loop_inner<S: EventSource, F: Future<Output = ()> + Send>(
     let mut loss_window = VecDeque::<(Instant, u64)>::new();
     let heartbeat_tick = tokio::time::interval(Duration::from_millis(100));
     tokio::pin!(heartbeat_tick);
+    let stats_tick = tokio::time::interval(Duration::from_secs(60));
+    tokio::pin!(stats_tick);
     tokio::pin!(shutdown);
     let mut shutdown_requested = false;
 
@@ -667,11 +669,39 @@ async fn run_loop_inner<S: EventSource, F: Future<Output = ()> + Send>(
                 }
                 None => break,
             },
+            _ = stats_tick.tick(), if !shutdown_requested && source.monitor_stats().is_some() => {
+                if let Some(stats) = source.monitor_stats() {
+                    tracing::info!(
+                        events_seen = stats.events_seen,
+                        cmdline_unavailable = stats.cmdline_unavailable,
+                        cmdline_unavailable_percent = percentage(stats.cmdline_unavailable, stats.events_seen),
+                        events_lost = stats.events_lost,
+                        "monitor event summary"
+                    );
+                }
+            },
         }
     }
 
+    if let Some(stats) = source.monitor_stats() {
+        tracing::info!(
+            events_seen = stats.events_seen,
+            cmdline_unavailable = stats.cmdline_unavailable,
+            cmdline_unavailable_percent = percentage(stats.cmdline_unavailable, stats.events_seen),
+            events_lost = stats.events_lost,
+            "monitor shutdown summary"
+        );
+    }
     sink.flush()?;
     Ok(())
+}
+
+fn percentage(part: u64, total: u64) -> f64 {
+    if total == 0 {
+        0.0
+    } else {
+        (part as f64 / total as f64) * 100.0
+    }
 }
 
 async fn append_resilient(
@@ -821,6 +851,11 @@ pub trait EventSource {
         false
     }
 
+    #[cfg(windows)]
+    fn monitor_stats(&self) -> Option<grabe_interceptor_win::MonitorStats> {
+        None
+    }
+
     /// Stop the underlying event producer while allowing already queued events
     /// to be drained by subsequent calls to [`EventSource::next`].
     fn stop(&mut self) -> Result<(), DaemonError> {
@@ -839,15 +874,18 @@ mod windows_monitor {
     pub struct MonitorHandle {
         receiver: mpsc::Receiver<RawEvent>,
         stop: Box<dyn FnMut() -> Result<(), MonitorError> + Send>,
+        stats: Box<dyn Fn() -> grabe_interceptor_win::MonitorStats + Send>,
     }
 
     impl MonitorHandle {
         fn from_etw(mut monitor: EtwMonitor) -> Self {
             let (_sender, closed_receiver) = mpsc::channel(1);
             let receiver = std::mem::replace(&mut monitor.events, closed_receiver);
+            let stats = monitor.stats_handle();
             Self {
                 receiver,
                 stop: Box::new(move || monitor.stop()),
+                stats: Box::new(move || stats.stats()),
             }
         }
 
@@ -858,11 +896,16 @@ mod windows_monitor {
             Self {
                 receiver,
                 stop: Box::new(stop),
+                stats: Box::new(grabe_interceptor_win::MonitorStats::default),
             }
         }
 
         fn stop(&mut self) -> Result<(), MonitorError> {
             (self.stop)()
+        }
+
+        pub fn stats(&self) -> grabe_interceptor_win::MonitorStats {
+            (self.stats)()
         }
     }
 
@@ -946,6 +989,10 @@ mod windows_monitor {
 
         fn expects_heartbeat(&self) -> bool {
             self.monitor.is_some()
+        }
+
+        fn monitor_stats(&self) -> Option<grabe_interceptor_win::MonitorStats> {
+            self.monitor.as_ref().map(MonitorHandle::stats)
         }
 
         fn stop(&mut self) -> Result<(), DaemonError> {
@@ -1104,6 +1151,25 @@ mod windows_monitor_tests {
         assert!(!normal.expects_heartbeat());
         normal.process_attached(77).unwrap();
         assert_eq!(*normal_configs.lock().unwrap(), vec![(vec![77], false)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn monitor_stats_summary_clock_ticks_every_sixty_seconds() {
+        let mut source = MonitorEventSource::new(MockFactory::default(), true);
+        source.startup().unwrap();
+        let mut summary_tick = tokio::time::interval(std::time::Duration::from_secs(60));
+        summary_tick.tick().await;
+        assert!(source.monitor_stats().is_some());
+        tokio::time::advance(std::time::Duration::from_secs(59)).await;
+        assert!(
+            tokio::time::timeout(std::time::Duration::ZERO, summary_tick.tick())
+                .await
+                .is_err()
+        );
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        tokio::time::timeout(std::time::Duration::ZERO, summary_tick.tick())
+            .await
+            .expect("the monitor summary timer should fire after sixty seconds");
     }
 }
 

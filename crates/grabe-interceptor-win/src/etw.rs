@@ -127,6 +127,44 @@ pub struct EtwMonitor {
     trace_thread: Option<ThreadJoinHandle<()>>,
     supervisor_thread: Option<ThreadJoinHandle<()>>,
     stopped: bool,
+    stats: Arc<MonitorStatsCounters>,
+}
+
+/// Counts accumulated by a live monitor.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MonitorStats {
+    pub events_seen: u64,
+    pub cmdline_unavailable: u64,
+    pub events_lost: u64,
+}
+
+#[derive(Default)]
+struct MonitorStatsCounters {
+    events_seen: AtomicU64,
+    cmdline_unavailable: AtomicU64,
+    events_lost: AtomicU64,
+    locally_dropped: AtomicU64,
+}
+
+impl MonitorStatsCounters {
+    fn snapshot(&self) -> MonitorStats {
+        MonitorStats {
+            events_seen: self.events_seen.load(Ordering::Relaxed),
+            cmdline_unavailable: self.cmdline_unavailable.load(Ordering::Relaxed),
+            events_lost: self.events_lost.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Cloneable read-only access to a monitor's live counters.
+#[derive(Clone)]
+pub struct MonitorStatsHandle(Arc<MonitorStatsCounters>);
+
+impl MonitorStatsHandle {
+    /// Return a cheap snapshot of the current counters.
+    pub fn stats(&self) -> MonitorStats {
+        self.0.snapshot()
+    }
 }
 
 struct SessionReservation(bool);
@@ -193,7 +231,7 @@ struct CallbackState {
     event_sender: Sender<RawEvent>,
     errors: UnboundedSender<MonitorError>,
     scope: Mutex<ProcessScope>,
-    locally_dropped: Arc<AtomicU64>,
+    stats: Arc<MonitorStatsCounters>,
     lookup_permits: Arc<Semaphore>,
     shutdown: Arc<AtomicBool>,
 }
@@ -259,7 +297,7 @@ impl EtwMonitor {
 
         let (events_sender, events) = mpsc::channel(1024);
         let (errors_sender, errors) = mpsc::unbounded_channel();
-        let locally_dropped = Arc::new(AtomicU64::new(0));
+        let stats = Arc::new(MonitorStatsCounters::default());
         let shutdown = Arc::new(AtomicBool::new(false));
         let trace_finished = Arc::new(AtomicBool::new(false));
         let fatal_reported = Arc::new(AtomicBool::new(false));
@@ -268,7 +306,7 @@ impl EtwMonitor {
             event_sender: events_sender.clone(),
             errors: errors_sender.clone(),
             scope: Mutex::new(scope),
-            locally_dropped: Arc::clone(&locally_dropped),
+            stats: Arc::clone(&stats),
             lookup_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_COMMAND_LINE_LOOKUPS)),
             shutdown: Arc::clone(&shutdown),
         });
@@ -329,7 +367,7 @@ impl EtwMonitor {
         let supervisor_shutdown = Arc::clone(&shutdown);
         let supervisor_finished = Arc::clone(&trace_finished);
         let supervisor_fatal_reported = Arc::clone(&fatal_reported);
-        let supervisor_dropped = Arc::clone(&locally_dropped);
+        let supervisor_stats = Arc::clone(&stats);
         let supervisor_errors = errors_sender.clone();
         let supervisor_events = events_sender;
         let supervisor_thread = match thread::Builder::new()
@@ -340,7 +378,7 @@ impl EtwMonitor {
                     supervisor_shutdown,
                     supervisor_finished,
                     supervisor_fatal_reported,
-                    supervisor_dropped,
+                    supervisor_stats,
                     supervisor_events,
                     supervisor_errors,
                 );
@@ -378,6 +416,7 @@ impl EtwMonitor {
             trace_thread: Some(trace_thread),
             supervisor_thread: Some(supervisor_thread),
             stopped: false,
+            stats,
         };
         reservation.release();
         Ok(monitor)
@@ -416,6 +455,16 @@ impl EtwMonitor {
             .and(trace_result)
             .and(supervisor_result)
             .and(handler_result)
+    }
+
+    /// Return a cheap snapshot of the monitor's event counters.
+    pub fn stats(&self) -> MonitorStats {
+        self.stats.snapshot()
+    }
+
+    /// Clone a read-only handle that remains live while the monitor runs.
+    pub fn stats_handle(&self) -> MonitorStatsHandle {
+        MonitorStatsHandle(Arc::clone(&self.stats))
     }
 }
 
@@ -523,7 +572,7 @@ fn supervise_session(
     shutdown: Arc<AtomicBool>,
     trace_finished: Arc<AtomicBool>,
     fatal_reported: Arc<AtomicBool>,
-    locally_dropped: Arc<AtomicU64>,
+    stats: Arc<MonitorStatsCounters>,
     events: Sender<RawEvent>,
     errors: UnboundedSender<MonitorError>,
 ) {
@@ -565,7 +614,7 @@ fn supervise_session(
         let etw_lost = u64::from(properties.properties.EventsLost)
             + u64::from(properties.properties.LogBuffersLost)
             + u64::from(properties.properties.RealTimeBuffersLost);
-        let local_lost = locally_dropped.load(Ordering::Acquire);
+        let local_lost = stats.locally_dropped.load(Ordering::Acquire);
         let total_lost = etw_lost.saturating_add(local_lost);
         if total_lost > last_reported_lost {
             let delta = total_lost - last_reported_lost;
@@ -576,7 +625,10 @@ fn supervise_session(
                 current_timestamp_ns(),
                 EventKind::EventLoss { count: delta },
             )) {
-                Ok(()) => last_reported_lost = total_lost,
+                Ok(()) => {
+                    last_reported_lost = total_lost;
+                    stats.events_lost.fetch_add(delta, Ordering::Relaxed);
+                }
                 Err(mpsc::error::TrySendError::Full(_)) => {}
                 Err(mpsc::error::TrySendError::Closed(_)) => {
                     report_fatal(&errors, &fatal_reported, MonitorError::EventReceiverClosed);
@@ -643,15 +695,15 @@ fn process_start_event(record: &EVENT_RECORD, state: &CallbackState) {
     if !in_scope {
         return;
     }
+    state.stats.events_seen.fetch_add(1, Ordering::Relaxed);
     let permit = match Arc::clone(&state.lookup_permits).try_acquire_owned() {
         Ok(permit) => permit,
         Err(_) => {
-            let _ =
-                state
-                    .locally_dropped
-                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                        Some(count.saturating_add(1))
-                    });
+            let _ = state.stats.locally_dropped.fetch_update(
+                Ordering::AcqRel,
+                Ordering::Acquire,
+                |count| Some(count.saturating_add(1)),
+            );
             return;
         }
     };
@@ -659,6 +711,7 @@ fn process_start_event(record: &EVENT_RECORD, state: &CallbackState) {
     let event_sender = state.event_sender.clone();
     let errors = state.errors.clone();
     let shutdown = Arc::clone(&state.shutdown);
+    let stats = Arc::clone(&state.stats);
     runtime.spawn(async move {
         let pid = captured.pid;
         let creation_time = captured.creation_time;
@@ -679,7 +732,8 @@ fn process_start_event(record: &EVENT_RECORD, state: &CallbackState) {
                 }
             };
         if looked_up_command_line.is_none() {
-            tracing::warn!("process command line is unavailable");
+            stats.cmdline_unavailable.fetch_add(1, Ordering::Relaxed);
+            tracing::debug!("process command line is unavailable");
         }
         if shutdown.load(Ordering::Acquire) {
             return;
