@@ -162,13 +162,21 @@ pub struct RunOptions {
 #[derive(Debug, Error)]
 pub enum DaemonError {
     #[cfg(windows)]
-    #[error(
-        "Windows ETW monitoring requires Administrator access; run grabe-daemon from an elevated terminal"
-    )]
-    MonitorAdministratorRequired,
-    #[cfg(windows)]
     #[error("failed to start Windows ETW monitor: {0}")]
     Monitor(#[from] grabe_interceptor_win::MonitorError),
+    #[cfg(windows)]
+    #[error(
+        "failed to start Windows ETW monitor (PID {pid:?}, time {time}): Win32 error {code}: {message}{hint}"
+    )]
+    MonitorStart {
+        pid: Option<u32>,
+        time: String,
+        code: u32,
+        message: String,
+        hint: String,
+        #[source]
+        source: grabe_interceptor_win::MonitorError,
+    },
     #[error("failed to load configuration {path}: {source}")]
     Config {
         path: PathBuf,
@@ -495,8 +503,7 @@ async fn run_loop_inner<S: EventSource, F: Future<Output = ()> + Send>(
         dropped: 0,
     };
     let heartbeat_timeout = Duration::from_secs(heartbeat_timeout_secs);
-    let expects_heartbeat = source.expects_heartbeat();
-    let mut last_heartbeat = expects_heartbeat.then(Instant::now);
+    let mut last_heartbeat = None;
     let mut heartbeat_outage = false;
     let mut log_outage = false;
     let mut drop_alerted = false;
@@ -505,6 +512,9 @@ async fn run_loop_inner<S: EventSource, F: Future<Output = ()> + Send>(
     tokio::pin!(heartbeat_tick);
     tokio::pin!(shutdown);
     let mut shutdown_requested = false;
+
+    #[cfg(windows)]
+    source.startup()?;
 
     loop {
         tokio::select! {
@@ -515,6 +525,7 @@ async fn run_loop_inner<S: EventSource, F: Future<Output = ()> + Send>(
             },
             event = watcher_events.recv(), if watcher_open && !shutdown_requested => match event {
                 Some(WatcherEvent::ProcessAttached(attached)) => {
+                    last_heartbeat = None;
                     tracing::info!(
                         pid = attached.pid,
                         bundle = %attached.bundle_dir.display(),
@@ -593,10 +604,9 @@ async fn run_loop_inner<S: EventSource, F: Future<Output = ()> + Send>(
                 while loss_window.front().is_some_and(|(at, _)| now.duration_since(*at) >= Duration::from_secs(60)) {
                     loss_window.pop_front();
                 }
-                if expects_heartbeat
-                    && !heartbeat_outage
-                    && last_heartbeat.is_some_and(|last| now.duration_since(last) >= heartbeat_timeout)
-                {
+                let heartbeat_timed_out = source.expects_heartbeat()
+                    && now.duration_since(*last_heartbeat.get_or_insert(now)) >= heartbeat_timeout;
+                if heartbeat_timed_out && !heartbeat_outage {
                     heartbeat_outage = true;
                     let record = LogRecord::HookHeartbeatLost { timestamp: Utc::now() };
                     append_resilient(sink.as_mut(), &mut pending, record, &mut recovery, &mut log_outage).await;
@@ -794,6 +804,11 @@ pub trait EventSource {
     fn next(&mut self) -> impl Future<Output = Option<RawEvent>> + Send;
 
     #[cfg(windows)]
+    fn startup(&mut self) -> Result<(), DaemonError> {
+        Ok(())
+    }
+
+    #[cfg(windows)]
     fn process_attached(&mut self, _pid: u32) -> Result<(), DaemonError> {
         Ok(())
     }
@@ -886,10 +901,19 @@ mod windows_monitor {
                 root_pids: self.roots.iter().copied().collect(),
                 debug_all: self.debug_all,
             };
-            self.monitor = Some(self.factory.start(cfg).map_err(|error| match error {
-                MonitorError::AdministratorRequired => DaemonError::MonitorAdministratorRequired,
-                other => DaemonError::Monitor(other),
-            })?);
+            let pid = self.roots.front().copied();
+            self.monitor = Some(
+                self.factory
+                    .start(cfg)
+                    .map_err(|error| super::monitor_start_error(error, pid))?,
+            );
+            Ok(())
+        }
+
+        pub fn start_at_startup(&mut self) -> Result<(), DaemonError> {
+            if self.debug_all && self.monitor.is_none() {
+                self.start()?;
+            }
             Ok(())
         }
     }
@@ -900,6 +924,10 @@ mod windows_monitor {
                 Some(monitor) => monitor.receiver.recv().await,
                 None => std::future::pending().await,
             }
+        }
+
+        fn startup(&mut self) -> Result<(), DaemonError> {
+            self.start_at_startup()
         }
 
         fn process_attached(&mut self, pid: u32) -> Result<(), DaemonError> {
@@ -917,7 +945,7 @@ mod windows_monitor {
         fn process_exited(&mut self, _pid: u32) {}
 
         fn expects_heartbeat(&self) -> bool {
-            true
+            self.monitor.is_some()
         }
 
         fn stop(&mut self) -> Result<(), DaemonError> {
@@ -926,6 +954,37 @@ mod windows_monitor {
             }
             Ok(())
         }
+    }
+}
+
+#[cfg(windows)]
+fn monitor_start_error(
+    error: grabe_interceptor_win::MonitorError,
+    pid: Option<u32>,
+) -> DaemonError {
+    use grabe_interceptor_win::MonitorError;
+    let code = match &error {
+        MonitorError::AdministratorRequired => Some(5),
+        MonitorError::EtwStatus { status, .. } => Some(*status),
+        _ => None,
+    };
+    if let Some(code) = code {
+        let message = std::io::Error::from_raw_os_error(code as i32).to_string();
+        let hint = if code == 5 {
+            "; requires Administrator, run from an elevated terminal".to_owned()
+        } else {
+            "; check for an existing ETW session or provider configuration".to_owned()
+        };
+        DaemonError::MonitorStart {
+            pid,
+            time: chrono::Utc::now().to_rfc3339(),
+            code,
+            message,
+            hint,
+            source: error,
+        }
+    } else {
+        DaemonError::Monitor(error)
     }
 }
 
@@ -943,13 +1002,13 @@ mod windows_monitor_tests {
     struct MockFactory {
         configs: Arc<Mutex<Vec<(Vec<u32>, bool)>>>,
         stops: Arc<Mutex<usize>>,
-        fail: bool,
+        fail: Option<MonitorError>,
     }
 
     impl MonitorFactory for MockFactory {
         fn start(&self, cfg: MonitorConfig) -> Result<MonitorHandle, MonitorError> {
-            if self.fail {
-                return Err(MonitorError::AdministratorRequired);
+            if let Some(error) = &self.fail {
+                return Err(error.clone());
             }
             self.configs
                 .lock()
@@ -1002,13 +1061,49 @@ mod windows_monitor_tests {
     fn administrator_failure_is_clear_and_does_not_panic() {
         let mut source = MonitorEventSource::new(
             MockFactory {
-                fail: true,
+                fail: Some(MonitorError::AdministratorRequired),
                 ..Default::default()
             },
             false,
         );
         let error = source.process_attached(10).unwrap_err();
         assert!(error.to_string().contains("elevated terminal"));
+        assert!(error.to_string().contains("Win32 error 5"));
+    }
+
+    #[test]
+    fn non_access_denied_start_error_shows_code_without_elevation_hint() {
+        let mut source = MonitorEventSource::new(
+            MockFactory {
+                fail: Some(MonitorError::EtwStatus {
+                    operation: "StartTraceW",
+                    status: 183,
+                }),
+                ..Default::default()
+            },
+            false,
+        );
+        let error = source.process_attached(42).unwrap_err().to_string();
+        assert!(error.contains("Win32 error 183"));
+        assert!(!error.contains("elevated terminal"));
+    }
+
+    #[test]
+    fn debug_mode_starts_at_startup_but_normal_mode_waits_for_attach() {
+        let debug_factory = MockFactory::default();
+        let debug_configs = Arc::clone(&debug_factory.configs);
+        let mut debug = MonitorEventSource::new(debug_factory, true);
+        debug.startup().unwrap();
+        assert_eq!(*debug_configs.lock().unwrap(), vec![(vec![], true)]);
+
+        let normal_factory = MockFactory::default();
+        let normal_configs = Arc::clone(&normal_factory.configs);
+        let mut normal = MonitorEventSource::new(normal_factory, false);
+        normal.startup().unwrap();
+        assert!(normal_configs.lock().unwrap().is_empty());
+        assert!(!normal.expects_heartbeat());
+        normal.process_attached(77).unwrap();
+        assert_eq!(*normal_configs.lock().unwrap(), vec![(vec![77], false)]);
     }
 }
 
