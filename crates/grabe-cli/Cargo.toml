@@ -3,9 +3,16 @@ name = "grabe-cli"
 version = "0.1.0"
 edition = "2024"
 
+[[bin]]
+name = "grabe"
+path = "src/main.rs"
+
 [dependencies]
 grabe-events = { workspace = true }
 grabe-logger = { workspace = true }   # `grabe log verify` reuses the HMAC check
+grabe-config = { workspace = true }
+grabe-analyzer = { workspace = true }
+grabe-policy = { workspace = true }
 clap       = { workspace = true }
 serde      = { workspace = true }
 serde_json = { workspace = true }
@@ -13,3 +20,6 @@ tokio      = { workspace = true }
 crossterm  = { workspace = true }
 chrono     = { workspace = true }
 anyhow     = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

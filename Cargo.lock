@@ -1890,10 +1890,14 @@ dependencies = [
  "chrono",
  "clap",
  "crossterm",
+ "grabe-analyzer",
+ "grabe-config",
  "grabe-events",
  "grabe-logger",
+ "grabe-policy",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 
