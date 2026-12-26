@@ -34,7 +34,7 @@ fn check_at(
     let exe = Path::new(event.exe_path.as_str());
     match ctx.bundle_dir.as_deref() {
         Some(bundle_dir) => {
-            if !exe.starts_with(bundle_dir) {
+            if !inside_bundle(exe, bundle_dir) {
                 scorer.add(
                     config.weights.l1_exe_outside_bundle,
                     ThreatTags::empty(),
@@ -66,11 +66,72 @@ fn check_at(
     }
 }
 
+fn inside_bundle(exe: &Path, bundle: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let exe = lexical_windows_path(&exe.to_string_lossy());
+        let bundle = lexical_windows_path(&bundle.to_string_lossy());
+        exe.starts_with(&bundle)
+    }
+    #[cfg(not(windows))]
+    {
+        exe.starts_with(bundle)
+    }
+}
+
+#[cfg(windows)]
+fn lexical_windows_path(path: &str) -> Vec<String> {
+    let path = path.strip_prefix(r"\\?\").unwrap_or(path);
+    let normalized = path.replace('/', r"\");
+    let mut components = Vec::new();
+    for component in normalized.split('\\') {
+        if component.is_empty() || component == "." {
+            continue;
+        }
+        if component == ".." {
+            if components.len() > 1 {
+                components.pop();
+            }
+        } else {
+            components.push(component.to_lowercase());
+        }
+    }
+    components
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use grabe_events::ClassifiedEvent;
     use std::path::PathBuf;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_bundle_prefix_is_lexical_and_component_wise() {
+        let bundle = Path::new(r"C:\Tor Browser\");
+        assert!(inside_bundle(
+            Path::new(r"C:\Tor Browser\Browser\firefox.exe"),
+            bundle
+        ));
+        assert!(!inside_bundle(
+            Path::new(r"C:\Elsewhere\firefox.exe"),
+            bundle
+        ));
+        assert!(inside_bundle(
+            Path::new(r"c:\tor browser\browser\firefox.exe"),
+            bundle
+        ));
+        assert!(!inside_bundle(Path::new(r"C:\Tor Browser2\x.exe"), bundle));
+        assert!(!inside_bundle(
+            Path::new(r"C:\Tor Browser\Browser\..\evil.exe"),
+            Path::new(r"C:\Tor Browser\Browser")
+        ));
+        assert!(inside_bundle(
+            Path::new(r"\\?\C:\Tor Browser\Browser\x.exe"),
+            bundle
+        ));
+        assert!(inside_bundle(Path::new(r"C:\Tor Browser\"), bundle));
+    }
 
     fn config() -> Config {
         Config::default()

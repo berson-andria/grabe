@@ -675,6 +675,7 @@ async fn run_loop_inner<S: EventSource, F: Future<Output = ()> + Send>(
                         events_seen = stats.events_seen,
                         cmdline_unavailable = stats.cmdline_unavailable,
                         cmdline_unavailable_percent = percentage(stats.cmdline_unavailable, stats.events_seen),
+                        path_unmapped = stats.path_unmapped,
                         events_lost = stats.events_lost,
                         "monitor event summary"
                     );
@@ -688,6 +689,7 @@ async fn run_loop_inner<S: EventSource, F: Future<Output = ()> + Send>(
             events_seen = stats.events_seen,
             cmdline_unavailable = stats.cmdline_unavailable,
             cmdline_unavailable_percent = percentage(stats.cmdline_unavailable, stats.events_seen),
+            path_unmapped = stats.path_unmapped,
             events_lost = stats.events_lost,
             "monitor shutdown summary"
         );

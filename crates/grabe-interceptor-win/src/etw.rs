@@ -1,13 +1,14 @@
 use crate::scope::ProcessScope;
 use crate::{ProcessStartFields, normalize_process_start};
 use grabe_events::{EventKind, RawEvent};
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr::null;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle as ThreadJoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::{self, Receiver, Sender, UnboundedReceiver, UnboundedSender};
@@ -18,6 +19,7 @@ use windows_sys::Wdk::System::Threading::{
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_WMI_INSTANCE_NOT_FOUND, FILETIME, GetLastError, HANDLE,
 };
+use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
 use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
 use windows_sys::Win32::System::Diagnostics::Etw::{
     CloseTrace, ControlTraceW, EVENT_CONTROL_CODE_ENABLE_PROVIDER, EVENT_RECORD,
@@ -64,6 +66,7 @@ const COMMAND_LINE_LOOKUP_TIMEOUT: Duration = Duration::from_millis(250);
 const COMMAND_LINE_QUERY_BUFFER_BYTES: usize = 64 * 1024 + 64;
 const FILETIME_UNIX_EPOCH: u64 = 116_444_736_000_000_000;
 const MAX_CONCURRENT_COMMAND_LINE_LOOKUPS: usize = 64;
+const DEVICE_MAP_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 
 static SESSION_RESERVED: AtomicBool = AtomicBool::new(false);
 static CTRL_HANDLER_REGISTERED: AtomicBool = AtomicBool::new(false);
@@ -136,6 +139,7 @@ pub struct MonitorStats {
     pub events_seen: u64,
     pub cmdline_unavailable: u64,
     pub events_lost: u64,
+    pub path_unmapped: u64,
 }
 
 #[derive(Default)]
@@ -143,6 +147,7 @@ struct MonitorStatsCounters {
     events_seen: AtomicU64,
     cmdline_unavailable: AtomicU64,
     events_lost: AtomicU64,
+    path_unmapped: AtomicU64,
     locally_dropped: AtomicU64,
 }
 
@@ -152,6 +157,7 @@ impl MonitorStatsCounters {
             events_seen: self.events_seen.load(Ordering::Relaxed),
             cmdline_unavailable: self.cmdline_unavailable.load(Ordering::Relaxed),
             events_lost: self.events_lost.load(Ordering::Relaxed),
+            path_unmapped: self.path_unmapped.load(Ordering::Relaxed),
         }
     }
 }
@@ -234,6 +240,8 @@ struct CallbackState {
     stats: Arc<MonitorStatsCounters>,
     lookup_permits: Arc<Semaphore>,
     shutdown: Arc<AtomicBool>,
+    device_map: Arc<Mutex<HashMap<String, String>>>,
+    last_device_map_refresh: Arc<Mutex<Instant>>,
 }
 
 #[repr(C)]
@@ -309,6 +317,8 @@ impl EtwMonitor {
             stats: Arc::clone(&stats),
             lookup_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_COMMAND_LINE_LOOKUPS)),
             shutdown: Arc::clone(&shutdown),
+            device_map: Arc::new(Mutex::new(query_device_map())),
+            last_device_map_refresh: Arc::new(Mutex::new(Instant::now())),
         });
 
         let mut logfile: EVENT_TRACE_LOGFILEW = unsafe { zeroed() };
@@ -671,6 +681,70 @@ unsafe extern "system" fn process_event_callback(record: *mut EVENT_RECORD) {
     }
 }
 
+fn query_device_map() -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for letter in b'A'..=b'Z' {
+        let drive = [letter as u16, b':' as u16, 0];
+        let mut target = vec![0u16; 1024];
+        let length =
+            unsafe { QueryDosDeviceW(drive.as_ptr(), target.as_mut_ptr(), target.len() as u32) };
+        if length == 0 {
+            continue;
+        }
+        let device = String::from_utf16_lossy(&target[..length as usize])
+            .split('\0')
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        if !device.is_empty() {
+            map.insert(device, format!("{}:", letter as char));
+        }
+    }
+    map
+}
+
+fn map_device_path(path: &str, map: &HashMap<String, String>) -> Option<String> {
+    map.iter()
+        .filter(|(device, _)| {
+            path.get(..device.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(device))
+                && (path.len() == device.len() || path.as_bytes().get(device.len()) == Some(&b'\\'))
+        })
+        .max_by_key(|(device, _)| device.len())
+        .map(|(device, drive)| format!("{}{}", drive, &path[device.len()..]))
+}
+
+fn normalize_device_path(
+    map: &Mutex<HashMap<String, String>>,
+    last_refresh: &Mutex<Instant>,
+    stats: &MonitorStatsCounters,
+    path: &str,
+) -> String {
+    if path.is_empty() {
+        return String::new();
+    }
+    if let Ok(mapping) = map.lock()
+        && let Some(normalized) = map_device_path(path, &mapping)
+    {
+        return normalized;
+    }
+    if let Ok(mut refreshed) = last_refresh.lock()
+        && refreshed.elapsed() >= DEVICE_MAP_REFRESH_INTERVAL
+    {
+        if let Ok(mut mapping) = map.lock() {
+            *mapping = query_device_map();
+        }
+        *refreshed = Instant::now();
+    }
+    if let Ok(mapping) = map.lock()
+        && let Some(normalized) = map_device_path(path, &mapping)
+    {
+        return normalized;
+    }
+    stats.path_unmapped.fetch_add(1, Ordering::Relaxed);
+    path.to_owned()
+}
+
 fn process_start_event(record: &EVENT_RECORD, state: &CallbackState) {
     let captured = match read_process_start(record) {
         Ok(captured) => captured,
@@ -712,6 +786,8 @@ fn process_start_event(record: &EVENT_RECORD, state: &CallbackState) {
     let errors = state.errors.clone();
     let shutdown = Arc::clone(&state.shutdown);
     let stats = Arc::clone(&state.stats);
+    let device_map = Arc::clone(&state.device_map);
+    let last_device_map_refresh = Arc::clone(&state.last_device_map_refresh);
     runtime.spawn(async move {
         let pid = captured.pid;
         let creation_time = captured.creation_time;
@@ -739,10 +815,16 @@ fn process_start_event(record: &EVENT_RECORD, state: &CallbackState) {
             return;
         }
 
+        let image = String::from_utf16_lossy(&captured.image_path);
+        let image = normalize_device_path(&device_map, &last_device_map_refresh, &stats, &image);
+        let image_path: Vec<u16> = image.encode_utf16().collect();
+        let parent_exe = parent_exe.map(|path| {
+            normalize_device_path(&device_map, &last_device_map_refresh, &stats, &path)
+        });
         let fields = ProcessStartFields {
             pid: captured.pid,
             parent_pid: captured.parent_pid,
-            image_path: &captured.image_path,
+            image_path: &image_path,
             parent_exe: parent_exe.as_deref(),
             command_line: looked_up_command_line.as_deref(),
             session_id: u64::from(captured.session_id),
@@ -997,6 +1079,53 @@ unsafe extern "system" fn console_ctrl_handler(_control_type: u32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_paths_map_by_boundary_and_case() {
+        let map = HashMap::from([
+            (r"\Device\HarddiskVolume3".to_owned(), "C:".to_owned()),
+            (r"\Device\HarddiskVolume30".to_owned(), "D:".to_owned()),
+        ]);
+        assert_eq!(
+            map_device_path(r"\Device\HarddiskVolume3\x.exe", &map).as_deref(),
+            Some(r"C:\x.exe")
+        );
+        assert_eq!(
+            map_device_path(r"\device\harddiskvolume3\x.exe", &map).as_deref(),
+            Some(r"C:\x.exe")
+        );
+        assert_eq!(
+            map_device_path(r"\Device\HarddiskVolume30\x.exe", &map).as_deref(),
+            Some(r"D:\x.exe")
+        );
+        assert_eq!(
+            map_device_path(r"\Device\HarddiskVolume300\x.exe", &map),
+            None
+        );
+        assert_eq!(map_device_path(r"\Device\Mup\host\x.exe", &map), None);
+        assert_eq!(map_device_path("", &map), None);
+    }
+
+    #[test]
+    fn unmapped_and_long_paths_are_preserved_before_raw_event_truncation() {
+        let map = Mutex::new(HashMap::from([(
+            r"\Device\HarddiskVolume3".to_owned(),
+            "C:".to_owned(),
+        )]));
+        let refresh = Mutex::new(Instant::now());
+        let stats = MonitorStatsCounters::default();
+        let unmapped = r"\Device\Mup\host\long.exe";
+        assert_eq!(
+            normalize_device_path(&map, &refresh, &stats, unmapped),
+            unmapped
+        );
+        let long = format!(r"\Device\HarddiskVolume3\{}", "x".repeat(500));
+        assert_eq!(
+            normalize_device_path(&map, &refresh, &stats, &long).len(),
+            503
+        );
+        assert_eq!(stats.snapshot().path_unmapped, 1);
+    }
 
     #[test]
     fn filetime_conversion_maps_unix_epoch() {
