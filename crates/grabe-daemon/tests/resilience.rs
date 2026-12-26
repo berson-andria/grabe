@@ -46,6 +46,7 @@ impl Fixture {
             threats: self.threats.clone(),
             data_dir: self.data.clone(),
             debug_all: false,
+            bundle_dir: None,
         })
         .unwrap()
     }

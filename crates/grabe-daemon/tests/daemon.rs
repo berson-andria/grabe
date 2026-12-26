@@ -61,6 +61,7 @@ impl Fixture {
             threats: self.threats.clone(),
             data_dir: self.data_dir.clone(),
             debug_all: false,
+            bundle_dir: None,
         }
     }
 }
@@ -145,6 +146,7 @@ fn startup_with_missing_threats_dir_fails_clearly() {
         threats: missing.clone(),
         data_dir: fixture.data_dir.clone(),
         debug_all: false,
+        bundle_dir: None,
     })
     .err()
     .expect("startup must fail when the threat directory is missing");
@@ -507,5 +509,98 @@ fn process_exit_keeps_bundle_context_for_l1() {
     assert!(lines.iter().any(|line| matches!(
         &line.record,
         LogRecord::Event(body) if body.event.score >= 0.3
+    )));
+}
+
+#[test]
+fn bundle_dir_flag_enables_l1_for_first_event() {
+    let fixture = Fixture::new();
+    let bundle = fixture.root.path().join("flag-bundle");
+    fs::create_dir(&bundle).unwrap();
+    let mut options = fixture.options();
+    options.bundle_dir = Some(bundle);
+    let daemon = start(&options).unwrap();
+    let log_file = daemon.open_report().file.clone();
+    let mut event = RawEvent::new(8, 1, 1000, 5, EventKind::ProcessSpawn);
+    event.set_exe_path(fixture.root.path().join("outside.exe").to_str().unwrap());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (watcher_tx, watcher_rx) = tokio::sync::mpsc::channel(1);
+        drop(watcher_tx);
+        run_loop(daemon, MockSource::from_events(vec![event]), watcher_rx)
+            .await
+            .unwrap();
+    });
+    assert!(read_log(&log_file).iter().any(|line| matches!(
+        &line.record,
+        LogRecord::Event(body) if body.event.score >= 0.3
+    )));
+}
+
+#[test]
+fn watcher_bundle_dir_overrides_flag_for_l1() {
+    let fixture = Fixture::new();
+    let flag_bundle = fixture.root.path().join("flag-bundle");
+    let watcher_bundle = fixture.root.path().join("watcher-bundle");
+    fs::create_dir(&flag_bundle).unwrap();
+    fs::create_dir(&watcher_bundle).unwrap();
+    let mut options = fixture.options();
+    options.bundle_dir = Some(flag_bundle);
+    let daemon = start(&options).unwrap();
+    let log_file = daemon.open_report().file.clone();
+    let mut event = RawEvent::new(8, 1, 1000, 5, EventKind::ProcessSpawn);
+    event.set_exe_path(watcher_bundle.join("browser.exe").to_str().unwrap());
+    let attached = ProcessAttached {
+        pid: 8,
+        exe: watcher_bundle.join("browser.exe"),
+        bundle_dir: watcher_bundle,
+        version: None,
+        parsed_version: None,
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (watcher_tx, watcher_rx) = tokio::sync::mpsc::channel(2);
+        watcher_tx
+            .send(WatcherEvent::ProcessAttached(attached))
+            .await
+            .unwrap();
+        drop(watcher_tx);
+        run_loop(daemon, MockSource::from_events(vec![event]), watcher_rx)
+            .await
+            .unwrap();
+    });
+    assert!(read_log(&log_file).iter().any(|line| matches!(
+        &line.record,
+        LogRecord::Event(body) if body.event.score == 0.0
+    )));
+}
+
+#[test]
+fn absent_flag_and_attach_keeps_l1_disabled() {
+    let fixture = Fixture::new();
+    let daemon = start(&fixture.options()).unwrap();
+    let log_file = daemon.open_report().file.clone();
+    let mut event = RawEvent::new(8, 1, 1000, 5, EventKind::ProcessSpawn);
+    event.set_exe_path(fixture.root.path().join("outside.exe").to_str().unwrap());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (watcher_tx, watcher_rx) = tokio::sync::mpsc::channel(1);
+        drop(watcher_tx);
+        run_loop(daemon, MockSource::from_events(vec![event]), watcher_rx)
+            .await
+            .unwrap();
+    });
+    assert!(read_log(&log_file).iter().any(|line| matches!(
+        &line.record,
+        LogRecord::Event(body) if body.event.score == 0.0
     )));
 }

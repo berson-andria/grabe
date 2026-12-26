@@ -1,4 +1,4 @@
-use crate::scope::ProcessScope;
+use crate::scope::{ProcessScope, add_roots};
 use crate::{ProcessStartFields, normalize_process_start};
 use grabe_events::{EventKind, RawEvent};
 use std::collections::HashMap;
@@ -73,10 +73,11 @@ static CTRL_HANDLER_REGISTERED: AtomicBool = AtomicBool::new(false);
 static ACTIVE_SESSION_HANDLE: AtomicU64 = AtomicU64::new(0);
 static CTRL_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
-/// Session options for the browser root and any additional Tor processes.
+/// Session options for optional browser and Tor process roots.
 #[derive(Debug, Clone, Default)]
 pub struct MonitorConfig {
-    /// Browser PID and optional Tor daemon/pluggable-transport root PIDs.
+    /// Browser PID and optional Tor daemon/pluggable-transport roots. Unavailable
+    /// PIDs are skipped and counted in [`MonitorStats::roots_skipped`].
     pub root_pids: Vec<u32>,
     /// Forward all process starts, bypassing process-tree filtering.
     pub debug_all: bool,
@@ -102,10 +103,6 @@ pub enum MonitorError {
     TrackingStateUnavailable,
     #[error("the daemon event receiver was closed")]
     EventReceiverClosed,
-    #[error("root process {pid} is unavailable or cannot be queried")]
-    RootProcessUnavailable { pid: u32 },
-    #[error("provide at least one root PID or enable debug_all")]
-    MissingRoots,
     #[error("an ETW monitor is already active in this process")]
     AlreadyActive,
     #[error("ETW monitor requires a running Tokio runtime")]
@@ -131,6 +128,7 @@ pub struct EtwMonitor {
     supervisor_thread: Option<ThreadJoinHandle<()>>,
     stopped: bool,
     stats: Arc<MonitorStatsCounters>,
+    scope: Arc<Mutex<ProcessScope>>,
 }
 
 /// Counts accumulated by a live monitor.
@@ -140,6 +138,7 @@ pub struct MonitorStats {
     pub cmdline_unavailable: u64,
     pub events_lost: u64,
     pub path_unmapped: u64,
+    pub roots_skipped: u64,
 }
 
 #[derive(Default)]
@@ -148,6 +147,7 @@ struct MonitorStatsCounters {
     cmdline_unavailable: AtomicU64,
     events_lost: AtomicU64,
     path_unmapped: AtomicU64,
+    roots_skipped: AtomicU64,
     locally_dropped: AtomicU64,
 }
 
@@ -158,6 +158,7 @@ impl MonitorStatsCounters {
             cmdline_unavailable: self.cmdline_unavailable.load(Ordering::Relaxed),
             events_lost: self.events_lost.load(Ordering::Relaxed),
             path_unmapped: self.path_unmapped.load(Ordering::Relaxed),
+            roots_skipped: self.roots_skipped.load(Ordering::Relaxed),
         }
     }
 }
@@ -236,7 +237,7 @@ struct CallbackState {
     runtime: Handle,
     event_sender: Sender<RawEvent>,
     errors: UnboundedSender<MonitorError>,
-    scope: Mutex<ProcessScope>,
+    scope: Arc<Mutex<ProcessScope>>,
     stats: Arc<MonitorStatsCounters>,
     lookup_permits: Arc<Semaphore>,
     shutdown: Arc<AtomicBool>,
@@ -269,10 +270,6 @@ impl EtwMonitor {
     pub fn start(config: MonitorConfig) -> Result<Self, MonitorError> {
         let reservation = SessionReservation::acquire()?;
         let runtime = Handle::try_current().map_err(|_| MonitorError::TokioRuntimeRequired)?;
-        if config.root_pids.is_empty() && !config.debug_all {
-            return Err(MonitorError::MissingRoots);
-        }
-
         stop_stale_session()?;
         let session_handle = start_session()?;
         let enable_status = unsafe {
@@ -293,19 +290,15 @@ impl EtwMonitor {
         }
 
         let mut scope = ProcessScope::new(config.debug_all);
+        let stats = Arc::new(MonitorStatsCounters::default());
         if !config.debug_all {
-            for pid in config.root_pids {
-                let Some(creation_time) = process_creation_time(pid) else {
-                    let _ = stop_session(session_handle);
-                    return Err(MonitorError::RootProcessUnavailable { pid });
-                };
-                scope.add_root(pid, creation_time);
-            }
+            let skipped = add_roots(&mut scope, config.root_pids, process_creation_time);
+            stats.roots_skipped.store(skipped, Ordering::Relaxed);
         }
+        let scope = Arc::new(Mutex::new(scope));
 
         let (events_sender, events) = mpsc::channel(1024);
         let (errors_sender, errors) = mpsc::unbounded_channel();
-        let stats = Arc::new(MonitorStatsCounters::default());
         let shutdown = Arc::new(AtomicBool::new(false));
         let trace_finished = Arc::new(AtomicBool::new(false));
         let fatal_reported = Arc::new(AtomicBool::new(false));
@@ -313,7 +306,7 @@ impl EtwMonitor {
             runtime: runtime.clone(),
             event_sender: events_sender.clone(),
             errors: errors_sender.clone(),
-            scope: Mutex::new(scope),
+            scope: Arc::clone(&scope),
             stats: Arc::clone(&stats),
             lookup_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_COMMAND_LINE_LOOKUPS)),
             shutdown: Arc::clone(&shutdown),
@@ -427,9 +420,33 @@ impl EtwMonitor {
             supervisor_thread: Some(supervisor_thread),
             stopped: false,
             stats,
+            scope,
         };
         reservation.release();
         Ok(monitor)
+    }
+
+    /// Add a root to this live session. An unavailable PID is counted and skipped.
+    pub fn add_root(&self, pid: u32) -> Result<(), MonitorError> {
+        let Some(creation_time) = process_creation_time(pid) else {
+            self.stats.roots_skipped.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(pid, "skipping unavailable monitor root");
+            return Ok(());
+        };
+        self.scope
+            .lock()
+            .map_err(|_| MonitorError::TrackingStateUnavailable)?
+            .add_root(pid, creation_time);
+        Ok(())
+    }
+
+    /// Register a bundle directory for process-start auto-rooting (maximum four).
+    pub fn add_bundle_dir(&self, path: impl AsRef<std::path::Path>) -> Result<(), MonitorError> {
+        self.scope
+            .lock()
+            .map_err(|_| MonitorError::TrackingStateUnavailable)?
+            .add_bundle_dir(&path.as_ref().to_string_lossy());
+        Ok(())
     }
 
     /// Stop the ETW session and join its worker threads.
@@ -754,6 +771,12 @@ fn process_start_event(record: &EVENT_RECORD, state: &CallbackState) {
         }
     };
     let process_image = crate::decode_utf16(&captured.image_path);
+    let process_image = normalize_device_path(
+        &state.device_map,
+        &state.last_device_map_refresh,
+        &state.stats,
+        &process_image,
+    );
     let (in_scope, parent_exe) = match state.scope.lock() {
         Ok(mut scope) => scope.process_start(
             captured.pid,
@@ -815,9 +838,7 @@ fn process_start_event(record: &EVENT_RECORD, state: &CallbackState) {
             return;
         }
 
-        let image = String::from_utf16_lossy(&captured.image_path);
-        let image = normalize_device_path(&device_map, &last_device_map_refresh, &stats, &image);
-        let image_path: Vec<u16> = image.encode_utf16().collect();
+        let image_path: Vec<u16> = process_image.encode_utf16().collect();
         let parent_exe = parent_exe.map(|path| {
             normalize_device_path(&device_map, &last_device_map_refresh, &stats, &path)
         });

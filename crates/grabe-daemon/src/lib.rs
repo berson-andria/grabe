@@ -156,6 +156,7 @@ pub struct RunOptions {
     pub threats: PathBuf,
     pub data_dir: PathBuf,
     pub debug_all: bool,
+    pub bundle_dir: Option<PathBuf>,
 }
 
 /// Errors raised during startup and while handling an event.
@@ -235,6 +236,7 @@ pub struct Daemon {
     heartbeat_timeout_secs: u64,
     memory_ring_events: usize,
     debug_all: bool,
+    configured_bundle_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -366,6 +368,11 @@ pub fn start(options: &RunOptions) -> Result<Daemon, DaemonError> {
         AnalyzerContext::default(),
         threat_watcher.current(),
     );
+    if let Some(bundle_dir) = &options.bundle_dir {
+        analyzer.set_context(AnalyzerContext {
+            bundle_dir: Some(bundle_dir.clone()),
+        });
+    }
     let policy = Policy::new(Arc::clone(&config), PolicyOptions::default())
         .with_suppressions(suppression_watcher.current());
 
@@ -395,6 +402,7 @@ pub fn start(options: &RunOptions) -> Result<Daemon, DaemonError> {
         heartbeat_timeout_secs: config.daemon.heartbeat_timeout_secs,
         memory_ring_events: config.daemon.memory_ring_events,
         debug_all: options.debug_all,
+        configured_bundle_dir: options.bundle_dir.clone(),
     })
 }
 
@@ -478,6 +486,7 @@ async fn run_loop_inner<S: EventSource, F: Future<Output = ()> + Send>(
         heartbeat_timeout_secs,
         memory_ring_events,
         debug_all,
+        configured_bundle_dir,
         ..
     } = daemon;
 
@@ -510,13 +519,16 @@ async fn run_loop_inner<S: EventSource, F: Future<Output = ()> + Send>(
     let mut loss_window = VecDeque::<(Instant, u64)>::new();
     let heartbeat_tick = tokio::time::interval(Duration::from_millis(100));
     tokio::pin!(heartbeat_tick);
-    let stats_tick = tokio::time::interval(Duration::from_secs(60));
-    tokio::pin!(stats_tick);
     tokio::pin!(shutdown);
     let mut shutdown_requested = false;
 
     #[cfg(windows)]
     source.startup()?;
+    if source.expects_heartbeat() {
+        last_heartbeat = Some(Instant::now());
+    }
+    let stats_tick = tokio::time::interval(Duration::from_secs(60));
+    tokio::pin!(stats_tick);
 
     loop {
         tokio::select! {
@@ -527,17 +539,25 @@ async fn run_loop_inner<S: EventSource, F: Future<Output = ()> + Send>(
             },
             event = watcher_events.recv(), if watcher_open && !shutdown_requested => match event {
                 Some(WatcherEvent::ProcessAttached(attached)) => {
-                    last_heartbeat = None;
+                    if let Some(flag_bundle_dir) = &configured_bundle_dir
+                        && flag_bundle_dir != &attached.bundle_dir
+                    {
+                        tracing::warn!(
+                            flag_bundle_dir = %flag_bundle_dir.display(),
+                            watcher_bundle_dir = %attached.bundle_dir.display(),
+                            "watcher bundle_dir differs from --bundle-dir; using watcher value for analyzer"
+                        );
+                    }
                     tracing::info!(
                         pid = attached.pid,
                         bundle = %attached.bundle_dir.display(),
                         "Tor Browser attached"
                     );
                     analyzer.set_context(AnalyzerContext {
-                        bundle_dir: Some(attached.bundle_dir),
+                        bundle_dir: Some(attached.bundle_dir.clone()),
                     });
                     #[cfg(windows)]
-                    source.process_attached(attached.pid)?;
+                    source.process_attached(attached.pid, &attached.bundle_dir)?;
                 }
                 Some(WatcherEvent::ProcessExited { pid }) => {
                     tracing::info!(pid, "Tor Browser exited");
@@ -676,6 +696,7 @@ async fn run_loop_inner<S: EventSource, F: Future<Output = ()> + Send>(
                         cmdline_unavailable = stats.cmdline_unavailable,
                         cmdline_unavailable_percent = percentage(stats.cmdline_unavailable, stats.events_seen),
                         path_unmapped = stats.path_unmapped,
+                        roots_skipped = stats.roots_skipped,
                         events_lost = stats.events_lost,
                         "monitor event summary"
                     );
@@ -690,6 +711,7 @@ async fn run_loop_inner<S: EventSource, F: Future<Output = ()> + Send>(
             cmdline_unavailable = stats.cmdline_unavailable,
             cmdline_unavailable_percent = percentage(stats.cmdline_unavailable, stats.events_seen),
             path_unmapped = stats.path_unmapped,
+            roots_skipped = stats.roots_skipped,
             events_lost = stats.events_lost,
             "monitor shutdown summary"
         );
@@ -841,7 +863,7 @@ pub trait EventSource {
     }
 
     #[cfg(windows)]
-    fn process_attached(&mut self, _pid: u32) -> Result<(), DaemonError> {
+    fn process_attached(&mut self, _pid: u32, _bundle_dir: &Path) -> Result<(), DaemonError> {
         Ok(())
     }
 
@@ -870,24 +892,40 @@ mod windows_monitor {
     use super::{DaemonError, EventSource};
     use grabe_events::RawEvent;
     use grabe_interceptor_win::{EtwMonitor, MonitorConfig, MonitorError};
-    use std::collections::VecDeque;
     use tokio::sync::mpsc;
+
+    type MonitorControl<T> = Box<dyn FnMut(T) -> Result<(), MonitorError> + Send>;
+    type BundleDirControl =
+        Box<dyn for<'a> FnMut(&'a std::path::Path) -> Result<(), MonitorError> + Send>;
 
     pub struct MonitorHandle {
         receiver: mpsc::Receiver<RawEvent>,
         stop: Box<dyn FnMut() -> Result<(), MonitorError> + Send>,
         stats: Box<dyn Fn() -> grabe_interceptor_win::MonitorStats + Send>,
+        add_root: MonitorControl<u32>,
+        add_bundle_dir: BundleDirControl,
     }
 
     impl MonitorHandle {
-        fn from_etw(mut monitor: EtwMonitor) -> Self {
+        fn from_etw(monitor: EtwMonitor) -> Self {
             let (_sender, closed_receiver) = mpsc::channel(1);
-            let receiver = std::mem::replace(&mut monitor.events, closed_receiver);
-            let stats = monitor.stats_handle();
+            let monitor = std::sync::Arc::new(std::sync::Mutex::new(monitor));
+            let receiver = std::mem::replace(&mut monitor.lock().unwrap().events, closed_receiver);
+            let stats = {
+                let monitor = monitor.lock().unwrap();
+                monitor.stats_handle()
+            };
+            let stop_monitor = std::sync::Arc::clone(&monitor);
+            let root_monitor = std::sync::Arc::clone(&monitor);
+            let bundle_monitor = std::sync::Arc::clone(&monitor);
             Self {
                 receiver,
-                stop: Box::new(move || monitor.stop()),
+                stop: Box::new(move || stop_monitor.lock().unwrap().stop()),
                 stats: Box::new(move || stats.stats()),
+                add_root: Box::new(move |pid| root_monitor.lock().unwrap().add_root(pid)),
+                add_bundle_dir: Box::new(move |path| {
+                    bundle_monitor.lock().unwrap().add_bundle_dir(path)
+                }),
             }
         }
 
@@ -895,10 +933,21 @@ mod windows_monitor {
             receiver: mpsc::Receiver<RawEvent>,
             stop: impl FnMut() -> Result<(), MonitorError> + Send + 'static,
         ) -> Self {
+            Self::from_receiver_with_control(receiver, stop, |_| Ok(()), |_| Ok(()))
+        }
+
+        pub(super) fn from_receiver_with_control(
+            receiver: mpsc::Receiver<RawEvent>,
+            stop: impl FnMut() -> Result<(), MonitorError> + Send + 'static,
+            add_root: impl FnMut(u32) -> Result<(), MonitorError> + Send + 'static,
+            add_bundle_dir: impl FnMut(&std::path::Path) -> Result<(), MonitorError> + Send + 'static,
+        ) -> Self {
             Self {
                 receiver,
                 stop: Box::new(stop),
                 stats: Box::new(grabe_interceptor_win::MonitorStats::default),
+                add_root: Box::new(add_root),
+                add_bundle_dir: Box::new(add_bundle_dir),
             }
         }
 
@@ -908,6 +957,13 @@ mod windows_monitor {
 
         pub fn stats(&self) -> grabe_interceptor_win::MonitorStats {
             (self.stats)()
+        }
+
+        fn add_root(&mut self, pid: u32) -> Result<(), MonitorError> {
+            (self.add_root)(pid)
+        }
+        fn add_bundle_dir(&mut self, path: &std::path::Path) -> Result<(), MonitorError> {
+            (self.add_bundle_dir)(path)
         }
     }
 
@@ -927,8 +983,8 @@ mod windows_monitor {
     pub struct MonitorEventSource<F> {
         factory: F,
         monitor: Option<MonitorHandle>,
-        roots: VecDeque<u32>,
         debug_all: bool,
+        bundle_dir: Option<std::path::PathBuf>,
     }
 
     impl<F: MonitorFactory> MonitorEventSource<F> {
@@ -936,17 +992,22 @@ mod windows_monitor {
             Self {
                 factory,
                 monitor: None,
-                roots: VecDeque::new(),
                 debug_all,
+                bundle_dir: None,
             }
+        }
+
+        pub fn with_bundle_dir(mut self, path: Option<std::path::PathBuf>) -> Self {
+            self.bundle_dir = path;
+            self
         }
 
         fn start(&mut self) -> Result<(), DaemonError> {
             let cfg = MonitorConfig {
-                root_pids: self.roots.iter().copied().collect(),
+                root_pids: Vec::new(),
                 debug_all: self.debug_all,
             };
-            let pid = self.roots.front().copied();
+            let pid = None;
             self.monitor = Some(
                 self.factory
                     .start(cfg)
@@ -956,8 +1017,13 @@ mod windows_monitor {
         }
 
         pub fn start_at_startup(&mut self) -> Result<(), DaemonError> {
-            if self.debug_all && self.monitor.is_none() {
+            if self.monitor.is_none() {
                 self.start()?;
+                if let (Some(path), Some(monitor)) = (&self.bundle_dir, self.monitor.as_mut()) {
+                    monitor
+                        .add_bundle_dir(path)
+                        .map_err(|e| super::monitor_start_error(e, None))?;
+                }
             }
             Ok(())
         }
@@ -975,16 +1041,20 @@ mod windows_monitor {
             self.start_at_startup()
         }
 
-        fn process_attached(&mut self, pid: u32) -> Result<(), DaemonError> {
-            if self.roots.contains(&pid) {
-                return Ok(());
-            }
-            self.roots.push_front(pid);
-            self.roots.truncate(16);
-            if let Some(mut old) = self.monitor.take() {
-                old.stop()?;
-            }
-            self.start()
+        fn process_attached(
+            &mut self,
+            pid: u32,
+            bundle_dir: &std::path::Path,
+        ) -> Result<(), DaemonError> {
+            let monitor = self.monitor.as_mut().ok_or_else(|| {
+                super::monitor_start_error(MonitorError::EventReceiverClosed, None)
+            })?;
+            monitor
+                .add_bundle_dir(bundle_dir)
+                .map_err(|e| super::monitor_start_error(e, Some(pid)))?;
+            monitor
+                .add_root(pid)
+                .map_err(|e| super::monitor_start_error(e, Some(pid)))
         }
 
         fn process_exited(&mut self, _pid: u32) {}
@@ -1051,6 +1121,7 @@ mod windows_monitor_tests {
     struct MockFactory {
         configs: Arc<Mutex<Vec<(Vec<u32>, bool)>>>,
         stops: Arc<Mutex<usize>>,
+        controls: Arc<Mutex<Vec<String>>>,
         fail: Option<MonitorError>,
     }
 
@@ -1065,45 +1136,61 @@ mod windows_monitor_tests {
                 .push((cfg.root_pids, cfg.debug_all));
             let (_tx, rx) = mpsc::channel(1);
             let stops = Arc::clone(&self.stops);
-            Ok(MonitorHandle::from_receiver(rx, move || {
-                *stops.lock().unwrap() += 1;
-                Ok(())
-            }))
+            let controls = Arc::clone(&self.controls);
+            Ok(MonitorHandle::from_receiver_with_control(
+                rx,
+                move || {
+                    *stops.lock().unwrap() += 1;
+                    Ok(())
+                },
+                move |pid| {
+                    controls.lock().unwrap().push(format!("root:{pid}"));
+                    Ok(())
+                },
+                {
+                    let controls = Arc::clone(&self.controls);
+                    move |path| {
+                        controls
+                            .lock()
+                            .unwrap()
+                            .push(format!("bundle:{}", path.display()));
+                        Ok(())
+                    }
+                },
+            ))
         }
     }
 
     #[test]
-    fn starts_and_restarts_only_on_distinct_attaches_and_never_stops_on_exit() {
+    fn starts_at_normal_startup_and_attaches_add_controls_without_restart() {
         let factory = MockFactory::default();
         let configs = Arc::clone(&factory.configs);
         let stops = Arc::clone(&factory.stops);
-        let mut source = MonitorEventSource::new(factory, true);
-        assert!(configs.lock().unwrap().is_empty());
-        source.process_attached(10).unwrap();
-        assert_eq!(*configs.lock().unwrap(), vec![(vec![10], true)]);
-        source.process_attached(20).unwrap();
-        assert_eq!(
-            *configs.lock().unwrap(),
-            vec![(vec![10], true), (vec![20, 10], true)]
-        );
-        assert_eq!(*stops.lock().unwrap(), 1);
-        source.process_exited(20);
-        assert_eq!(*stops.lock().unwrap(), 1);
-        assert!(source.expects_heartbeat());
-    }
-
-    #[test]
-    fn root_history_keeps_the_newest_sixteen_pids() {
-        let factory = MockFactory::default();
-        let configs = Arc::clone(&factory.configs);
+        let controls = Arc::clone(&factory.controls);
         let mut source = MonitorEventSource::new(factory, false);
-        for pid in 1..=17 {
-            source.process_attached(pid).unwrap();
-        }
+        assert!(configs.lock().unwrap().is_empty());
+        source.startup().unwrap();
+        assert_eq!(*configs.lock().unwrap(), vec![(vec![], false)]);
+        source
+            .process_attached(10, std::path::Path::new("C:/Tor Browser"))
+            .unwrap();
+        source
+            .process_attached(20, std::path::Path::new("C:/Tor Browser"))
+            .unwrap();
+        assert_eq!(*configs.lock().unwrap(), vec![(vec![], false)]);
         assert_eq!(
-            configs.lock().unwrap().last().unwrap(),
-            &((2..=17).rev().collect::<Vec<_>>(), false)
+            *controls.lock().unwrap(),
+            vec![
+                "bundle:C:/Tor Browser",
+                "root:10",
+                "bundle:C:/Tor Browser",
+                "root:20"
+            ]
         );
+        assert_eq!(*stops.lock().unwrap(), 0);
+        source.process_exited(20);
+        assert_eq!(*stops.lock().unwrap(), 0);
+        assert!(source.expects_heartbeat());
     }
 
     #[test]
@@ -1115,7 +1202,7 @@ mod windows_monitor_tests {
             },
             false,
         );
-        let error = source.process_attached(10).unwrap_err();
+        let error = source.startup().unwrap_err();
         assert!(error.to_string().contains("elevated terminal"));
         assert!(error.to_string().contains("Win32 error 5"));
     }
@@ -1132,13 +1219,13 @@ mod windows_monitor_tests {
             },
             false,
         );
-        let error = source.process_attached(42).unwrap_err().to_string();
+        let error = source.startup().unwrap_err().to_string();
         assert!(error.contains("Win32 error 183"));
         assert!(!error.contains("elevated terminal"));
     }
 
     #[test]
-    fn debug_mode_starts_at_startup_but_normal_mode_waits_for_attach() {
+    fn debug_and_normal_modes_start_at_startup() {
         let debug_factory = MockFactory::default();
         let debug_configs = Arc::clone(&debug_factory.configs);
         let mut debug = MonitorEventSource::new(debug_factory, true);
@@ -1149,10 +1236,8 @@ mod windows_monitor_tests {
         let normal_configs = Arc::clone(&normal_factory.configs);
         let mut normal = MonitorEventSource::new(normal_factory, false);
         normal.startup().unwrap();
-        assert!(normal_configs.lock().unwrap().is_empty());
-        assert!(!normal.expects_heartbeat());
-        normal.process_attached(77).unwrap();
-        assert_eq!(*normal_configs.lock().unwrap(), vec![(vec![77], false)]);
+        assert_eq!(*normal_configs.lock().unwrap(), vec![(vec![], false)]);
+        assert!(normal.expects_heartbeat());
     }
 
     #[tokio::test(start_paused = true)]

@@ -39,6 +39,9 @@ enum Command {
         /// Forward events from every process (debug only; invalidates L1 and replay tuning).
         #[arg(long)]
         debug_forward_all: bool,
+        /// Register a Tor Browser bundle directory before attaching.
+        #[arg(long)]
+        bundle_dir: Option<PathBuf>,
     },
 }
 
@@ -61,12 +64,14 @@ fn main() -> Result<()> {
             data_dir,
             mock_events,
             debug_forward_all,
+            bundle_dir,
         } => {
             let options = RunOptions {
                 config,
                 threats,
                 data_dir: data_dir.unwrap_or_else(default_data_dir),
                 debug_all: debug_forward_all,
+                bundle_dir: bundle_dir.clone(),
             };
             if debug_forward_all {
                 tracing::warn!(
@@ -101,7 +106,8 @@ fn run(options: RunOptions, mock_events: Option<PathBuf>) -> Result<()> {
             #[cfg(windows)]
             let result = grabe_daemon::run_loop_with_shutdown(
                 daemon,
-                MonitorEventSource::new(EtwMonitorFactory, options.debug_all),
+                MonitorEventSource::new(EtwMonitorFactory, options.debug_all)
+                    .with_bundle_dir(options.bundle_dir.clone()),
                 watcher_events,
                 async {
                     if let Err(error) = tokio::signal::ctrl_c().await {
@@ -134,11 +140,14 @@ mod tests {
             "--mock-events",
             "events.jsonl",
             "--debug-forward-all",
+            "--bundle-dir",
+            "C:/Tor Browser",
         ])
         .unwrap();
         let Command::Run {
             mock_events,
             debug_forward_all,
+            bundle_dir,
             ..
         } = cli.command
         else {
@@ -146,6 +155,7 @@ mod tests {
         };
         assert_eq!(mock_events, Some(PathBuf::from("events.jsonl")));
         assert!(debug_forward_all);
+        assert_eq!(bundle_dir, Some(PathBuf::from("C:/Tor Browser")));
     }
 }
 
