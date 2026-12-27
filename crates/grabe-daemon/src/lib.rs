@@ -361,6 +361,25 @@ pub enum DaemonAlert {
     LoggerFailure { message: String },
 }
 
+fn broadcast_alert(alerts: &broadcast::Sender<DaemonAlert>, alert: DaemonAlert) {
+    let summary = match &alert {
+        DaemonAlert::Event(body) => {
+            format!(
+                "high alert decision for process pid {}",
+                body.event.event.pid
+            )
+        }
+        DaemonAlert::EventLoss { count } => format!("ETW reported {count} lost events"),
+        DaemonAlert::DropBurst { count, .. } => {
+            format!("event drop burst: {count} events lost in one minute")
+        }
+        DaemonAlert::HeartbeatLost { .. } => "event source heartbeat lost".to_owned(),
+        DaemonAlert::LoggerFailure { .. } => "audit logger failure; events are buffered".to_owned(),
+    };
+    tracing::warn!(alert = %summary, "daemon alert");
+    let _ = alerts.send(alert);
+}
+
 /// Append/reopen boundary for the daemon audit log.
 pub trait LogSink {
     fn append(&mut self, record: LogRecord) -> Result<u64, LogError>;
@@ -800,7 +819,7 @@ async fn run_loop_inner<S: EventSource, F: Future<Output = ()> + Send>(
                     heartbeat_outage = true;
                     let record = LogRecord::HookHeartbeatLost { timestamp: Utc::now() };
                     append_resilient(sink.as_mut(), &mut pending, record, &mut recovery, &mut log_outage).await;
-                    let _ = alerts.send(DaemonAlert::HeartbeatLost {
+                    broadcast_alert(&alerts, DaemonAlert::HeartbeatLost {
                         level: AlertLevel::High,
                     });
                 }
@@ -816,11 +835,11 @@ async fn run_loop_inner<S: EventSource, F: Future<Output = ()> + Send>(
                             loss_window.push_back((now, count));
                             let total = loss_window.iter().fold(0u64, |sum, (_, n)| sum.saturating_add(*n));
                             append_resilient(sink.as_mut(), &mut pending, LogRecord::EventLoss { timestamp: Utc::now(), count }, &mut recovery, &mut log_outage).await;
-                            let _ = alerts.send(DaemonAlert::EventLoss { count });
+                            broadcast_alert(&alerts, DaemonAlert::EventLoss { count });
                             if total > drop_burst_per_min {
                                 if !drop_alerted {
                                     drop_alerted = true;
-                                    let _ = alerts.send(DaemonAlert::DropBurst {
+                                    broadcast_alert(&alerts, DaemonAlert::DropBurst {
                                         count: total,
                                         level: AlertLevel::High,
                                     });
@@ -851,8 +870,8 @@ async fn run_loop_inner<S: EventSource, F: Future<Output = ()> + Send>(
                                 },
                                 suppressed_by: info.suppressed_by,
                             };
-                            if matches!(body.decision, Decision::Alert(_)) {
-                                let _ = alerts.send(DaemonAlert::Event(Box::new(body.clone())));
+                            if matches!(body.decision, Decision::Alert(AlertLevel::High)) {
+                                broadcast_alert(&alerts, DaemonAlert::Event(Box::new(body.clone())));
                             }
                             append_resilient(sink.as_mut(), &mut pending, LogRecord::Event(body), &mut recovery, &mut log_outage).await;
                         }
@@ -864,11 +883,13 @@ async fn run_loop_inner<S: EventSource, F: Future<Output = ()> + Send>(
                 if let Some(stats) = source.monitor_stats() {
                     tracing::info!(
                         events_seen = stats.events_seen,
+                        event_ids = ?stats.event_ids,
+                        events_ignored = stats.events_ignored,
                         cmdline_unavailable = stats.cmdline_unavailable,
-                        cmdline_unavailable_percent = percentage(stats.cmdline_unavailable, stats.events_seen),
+                        cmdline_unavailable_percent = percentage(stats.cmdline_unavailable, stats.process_start_events),
                         path_unmapped = stats.path_unmapped,
                         roots_skipped = stats.roots_skipped,
-                        events_lost = stats.events_lost,
+                        events_lost_total = stats.events_lost,
                         recorded_events = recorder.as_ref().map_or(0, |r| r.events),
                         recording_errors = recorder.as_ref().map_or(0, |r| r.errors),
                         "monitor event summary"
@@ -890,11 +911,13 @@ async fn run_loop_inner<S: EventSource, F: Future<Output = ()> + Send>(
     if let Some(stats) = source.monitor_stats() {
         tracing::info!(
             events_seen = stats.events_seen,
+            event_ids = ?stats.event_ids,
+            events_ignored = stats.events_ignored,
             cmdline_unavailable = stats.cmdline_unavailable,
-            cmdline_unavailable_percent = percentage(stats.cmdline_unavailable, stats.events_seen),
+            cmdline_unavailable_percent = percentage(stats.cmdline_unavailable, stats.process_start_events),
             path_unmapped = stats.path_unmapped,
             roots_skipped = stats.roots_skipped,
-            events_lost = stats.events_lost,
+            events_lost_total = stats.events_lost,
             recorded_events = recorder.as_ref().map_or(0, |r| r.events),
             recording_errors = recorder.as_ref().map_or(0, |r| r.errors),
             "monitor shutdown summary"
@@ -951,9 +974,12 @@ async fn append_resilient(
         }
         if !*outage {
             *outage = true;
-            let _ = runtime.alerts.send(DaemonAlert::LoggerFailure {
-                message: error.to_string(),
-            });
+            broadcast_alert(
+                &runtime.alerts,
+                DaemonAlert::LoggerFailure {
+                    message: error.to_string(),
+                },
+            );
         }
     }
     if pending.is_empty() {
@@ -968,9 +994,12 @@ async fn append_resilient(
                     }
                     if !*outage {
                         *outage = true;
-                        let _ = runtime.alerts.send(DaemonAlert::LoggerFailure {
-                            message: error.to_string(),
-                        });
+                        broadcast_alert(
+                            &runtime.alerts,
+                            DaemonAlert::LoggerFailure {
+                                message: error.to_string(),
+                            },
+                        );
                     }
                     break;
                 }
@@ -991,9 +1020,12 @@ async fn append_resilient(
         Err(error) => {
             if !*outage {
                 *outage = true;
-                let _ = runtime.alerts.send(DaemonAlert::LoggerFailure {
-                    message: error.to_string(),
-                });
+                broadcast_alert(
+                    &runtime.alerts,
+                    DaemonAlert::LoggerFailure {
+                        message: error.to_string(),
+                    },
+                );
             }
         }
     }

@@ -11,3 +11,7 @@ this mode because the event population differs from normal scoped monitoring.
 
 Recordings contain real command lines and paths; keep them private.
 Delete recordings after tuning.
+
+Alerts broadcast by the daemon are also written as one-line WARN records to
+stderr. These summaries omit command lines and include event-loss and drop-burst
+counts, heartbeat loss, logger failure, and high-level policy decisions.

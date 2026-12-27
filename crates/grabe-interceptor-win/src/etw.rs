@@ -59,8 +59,32 @@ const KERNEL_PROCESS_PROVIDER: GUID = GUID {
     data4: [0xa0, 0xc7, 0x2f, 0xad, 0x1f, 0xd0, 0xe7, 0x16],
 };
 const PROCESS_KEYWORD: u64 = 0x10;
+// Verified with `logman query providers "Microsoft-Windows-Kernel-Process"`:
+// PROCESS is 0x10 and Informational is the provider's lowest advertised level (4).
+const PROCESS_PROVIDER_LEVEL: u8 = 4;
 const PROCESS_START_EVENT_ID: u16 = 1;
 const PROCESS_STOP_EVENT_ID: u16 = 2;
+// 64 KB buffers and CPU-scaled counts absorb startup bursts, with a 64 MB cap.
+const SESSION_BUFFER_SIZE_KB: u32 = 64;
+const SESSION_MIN_BUFFERS_PER_CPU: u32 = 2;
+const SESSION_MAX_BUFFERS_PER_CPU: u32 = 4;
+const SESSION_MAX_BUFFERS: u32 = 1024;
+const SESSION_FLUSH_TIMER_SECONDS: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ProviderEnableConfig {
+    level: u8,
+    match_any_keyword: u64,
+    match_all_keyword: u64,
+}
+
+const fn provider_enable_config() -> ProviderEnableConfig {
+    ProviderEnableConfig {
+        level: PROCESS_PROVIDER_LEVEL,
+        match_any_keyword: PROCESS_KEYWORD,
+        match_all_keyword: 0,
+    }
+}
 const PROPERTY_BUFFER_LIMIT: u32 = 1024 * 1024;
 const COMMAND_LINE_LOOKUP_TIMEOUT: Duration = Duration::from_millis(250);
 const COMMAND_LINE_QUERY_BUFFER_BYTES: usize = 64 * 1024 + 64;
@@ -132,9 +156,12 @@ pub struct EtwMonitor {
 }
 
 /// Counts accumulated by a live monitor.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MonitorStats {
     pub events_seen: u64,
+    pub process_start_events: u64,
+    pub event_ids: Vec<(u16, u64)>,
+    pub events_ignored: u64,
     pub cmdline_unavailable: u64,
     pub events_lost: u64,
     pub path_unmapped: u64,
@@ -145,18 +172,51 @@ pub struct MonitorStats {
 #[derive(Default)]
 struct MonitorStatsCounters {
     events_seen: AtomicU64,
+    process_start_events: AtomicU64,
     cmdline_unavailable: AtomicU64,
     events_lost: AtomicU64,
     path_unmapped: AtomicU64,
     roots_skipped: AtomicU64,
     children_accepted_via_tombstone: AtomicU64,
     locally_dropped: AtomicU64,
+    event_ids: Mutex<HashMap<u16, u64>>,
+    events_ignored: AtomicU64,
 }
 
 impl MonitorStatsCounters {
+    fn record_event_id(&self, event_id: u16) {
+        self.events_seen.fetch_add(1, Ordering::Relaxed);
+        if event_id == PROCESS_START_EVENT_ID {
+            self.process_start_events.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Ok(mut ids) = self.event_ids.lock() {
+            *ids.entry(event_id).or_default() += 1;
+        }
+        if event_id != PROCESS_START_EVENT_ID && event_id != PROCESS_STOP_EVENT_ID {
+            self.events_ignored.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     fn snapshot(&self) -> MonitorStats {
         MonitorStats {
             events_seen: self.events_seen.load(Ordering::Relaxed),
+            process_start_events: self.process_start_events.load(Ordering::Relaxed),
+            event_ids: {
+                let mut ids = self
+                    .event_ids
+                    .lock()
+                    .map(|counts| {
+                        counts
+                            .iter()
+                            .map(|(id, count)| (*id, *count))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                ids.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                ids.truncate(5);
+                ids
+            },
+            events_ignored: self.events_ignored.load(Ordering::Relaxed),
             cmdline_unavailable: self.cmdline_unavailable.load(Ordering::Relaxed),
             events_lost: self.events_lost.load(Ordering::Relaxed),
             path_unmapped: self.path_unmapped.load(Ordering::Relaxed),
@@ -225,6 +285,14 @@ impl PropertiesBuffer {
         value.properties.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
         value.properties.Wnode.ClientContext = 2;
         value.properties.LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
+        let cpus = std::thread::available_parallelism().map_or(1, |count| count.get()) as u32;
+        value.properties.BufferSize = SESSION_BUFFER_SIZE_KB;
+        value.properties.MinimumBuffers =
+            (cpus * SESSION_MIN_BUFFERS_PER_CPU).clamp(2, SESSION_MAX_BUFFERS);
+        value.properties.MaximumBuffers = (cpus * SESSION_MAX_BUFFERS_PER_CPU)
+            .max(value.properties.MinimumBuffers)
+            .min(SESSION_MAX_BUFFERS);
+        value.properties.FlushTimer = SESSION_FLUSH_TIMER_SECONDS;
         value
     }
 }
@@ -277,14 +345,15 @@ impl EtwMonitor {
         let runtime = Handle::try_current().map_err(|_| MonitorError::TokioRuntimeRequired)?;
         stop_stale_session()?;
         let session_handle = start_session()?;
+        let provider_config = provider_enable_config();
         let enable_status = unsafe {
             EnableTraceEx2(
                 session_handle,
                 &KERNEL_PROCESS_PROVIDER,
                 EVENT_CONTROL_CODE_ENABLE_PROVIDER,
-                4,
-                PROCESS_KEYWORD,
-                0,
+                provider_config.level,
+                provider_config.match_any_keyword,
+                provider_config.match_all_keyword,
                 0,
                 null(),
             )
@@ -648,17 +717,20 @@ fn supervise_session(
             + u64::from(properties.properties.LogBuffersLost)
             + u64::from(properties.properties.RealTimeBuffersLost);
         let local_lost = stats.locally_dropped.load(Ordering::Acquire);
+        let total_lost = etw_lost.saturating_add(local_lost);
         if last_summary.elapsed() >= Duration::from_secs(60) {
+            let snapshot = stats.snapshot();
             tracing::info!(
-                events_seen = stats.events_seen.load(Ordering::Relaxed),
-                children_accepted_via_tombstone = stats
-                    .children_accepted_via_tombstone
-                    .load(Ordering::Relaxed),
+                events_seen = snapshot.events_seen,
+                event_ids = ?snapshot.event_ids,
+                events_ignored = snapshot.events_ignored,
+                events_lost_total = total_lost,
+                children_accepted_via_tombstone = snapshot.children_accepted_via_tombstone,
                 "ETW monitor 60s summary"
             );
             last_summary = Instant::now();
         }
-        let total_lost = etw_lost.saturating_add(local_lost);
+        // ETW query values are cumulative; publish their increase as an interval delta.
         if total_lost > last_reported_lost {
             let delta = total_lost - last_reported_lost;
             match events.try_send(RawEvent::new(
@@ -707,7 +779,9 @@ unsafe extern "system" fn process_event_callback(record: *mut EVENT_RECORD) {
         return;
     }
     let state = unsafe { &*context };
-    match record.EventHeader.EventDescriptor.Id {
+    let event_id = record.EventHeader.EventDescriptor.Id;
+    state.stats.record_event_id(event_id);
+    match event_id {
         PROCESS_START_EVENT_ID => process_start_event(record, state),
         PROCESS_STOP_EVENT_ID => process_stop_event(record, state),
         _ => {}
@@ -815,7 +889,6 @@ fn process_start_event(record: &EVENT_RECORD, state: &CallbackState) {
             .children_accepted_via_tombstone
             .fetch_add(1, Ordering::Relaxed);
     }
-    state.stats.events_seen.fetch_add(1, Ordering::Relaxed);
     let permit = match Arc::clone(&state.lookup_permits).try_acquire_owned() {
         Ok(permit) => permit,
         Err(_) => {
@@ -1124,6 +1197,49 @@ unsafe extern "system" fn console_ctrl_handler(_control_type: u32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_enable_config_is_process_only_at_informational_level() {
+        let config = provider_enable_config();
+        // Verified against `logman query providers "Microsoft-Windows-Kernel-Process"`.
+        assert_eq!(config.match_any_keyword, 0x10);
+        assert_eq!(config.match_all_keyword, 0);
+        assert_eq!(config.level, 4);
+    }
+
+    #[test]
+    fn event_counter_tracks_ids_and_ignored_events_from_a_fake_stream() {
+        let stats = MonitorStatsCounters::default();
+        for event_id in [1, 2, 9, 9, 9, 7, 7, 8, 10] {
+            stats.record_event_id(event_id);
+        }
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.events_seen, 9);
+        assert_eq!(snapshot.process_start_events, 1);
+        assert_eq!(snapshot.events_ignored, 7);
+        assert_eq!(
+            snapshot.event_ids,
+            vec![(9, 3), (7, 2), (1, 1), (2, 1), (8, 1)]
+        );
+    }
+
+    #[test]
+    fn session_buffer_settings_scale_with_cpu_count_and_stay_bounded() {
+        let properties = PropertiesBuffer::for_start().properties;
+        let cpus = std::thread::available_parallelism().map_or(1, |count| count.get()) as u32;
+        assert_eq!(properties.BufferSize, SESSION_BUFFER_SIZE_KB);
+        assert_eq!(
+            properties.MinimumBuffers,
+            (cpus * SESSION_MIN_BUFFERS_PER_CPU).max(2)
+        );
+        assert_eq!(
+            properties.MaximumBuffers,
+            (cpus * SESSION_MAX_BUFFERS_PER_CPU)
+                .max(properties.MinimumBuffers)
+                .min(SESSION_MAX_BUFFERS)
+        );
+        assert_eq!(properties.FlushTimer, SESSION_FLUSH_TIMER_SECONDS);
+    }
 
     #[test]
     fn device_paths_map_by_boundary_and_case() {

@@ -14,6 +14,28 @@ use std::{
     time::Duration,
 };
 
+#[derive(Clone)]
+struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CaptureWriter {
+    type Writer = CaptureWriterGuard;
+    fn make_writer(&'a self) -> Self::Writer {
+        CaptureWriterGuard(Arc::clone(&self.0))
+    }
+}
+
+struct CaptureWriterGuard(Arc<Mutex<Vec<u8>>>);
+
+impl io::Write for CaptureWriterGuard {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 struct Fixture {
     _root: tempfile::TempDir,
     data: PathBuf,
@@ -247,6 +269,43 @@ async fn reopen_failure_keeps_monitoring_and_alerts_once_for_the_outage() {
         failures += usize::from(matches!(alert, DaemonAlert::LoggerFailure { .. }));
     }
     assert_eq!(failures, 1, "one logger alert for the continuous outage");
+}
+
+#[tokio::test]
+async fn mock_event_loss_is_broadcast_and_logged_as_a_one_line_warn() {
+    let fixture = Fixture::new("");
+    let daemon = fixture.start();
+    let mut alerts = daemon.subscribe_alerts();
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(CaptureWriter(Arc::clone(&captured)))
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    run_loop_with_sink(
+        daemon,
+        grabe_daemon::MockSource::from_events(vec![RawEvent::new(
+            0,
+            0,
+            0,
+            1,
+            EventKind::EventLoss { count: 1 },
+        )]),
+        closed_watcher(),
+        FailingSink(Arc::new(Mutex::new(SinkState::default()))),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        alerts.try_recv(),
+        Ok(DaemonAlert::EventLoss { count: 1 })
+    ));
+    let output = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+    assert!(output.contains("WARN"));
+    assert!(output.contains("ETW reported 1 lost events"));
+    assert_eq!(output.lines().count(), 1);
+    assert!(!output.contains("command"));
 }
 
 #[tokio::test]
