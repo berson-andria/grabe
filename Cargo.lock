@@ -2043,6 +2043,19 @@ dependencies = [
 [[package]]
 name = "grabe-replay"
 version = "0.1.0"
+dependencies = [
+ "clap",
+ "grabe-analyzer",
+ "grabe-config",
+ "grabe-events",
+ "grabe-policy",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tempfile",
+ "tokio",
+]
 
 [[package]]
 name = "grabe-sandbox"

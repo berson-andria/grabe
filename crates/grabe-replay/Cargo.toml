@@ -5,3 +5,20 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+clap = { workspace = true }
+grabe-analyzer = { workspace = true }
+grabe-config = { workspace = true }
+grabe-events = { workspace = true, features = ["std", "serde"] }
+grabe-policy = { workspace = true }
+serde_json = { workspace = true }
+serde = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[[bin]]
+name = "grabe-replay"
+path = "src/main.rs"
