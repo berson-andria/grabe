@@ -62,6 +62,7 @@ impl Fixture {
             data_dir: self.data_dir.clone(),
             debug_all: false,
             bundle_dir: None,
+            record_events: None,
         }
     }
 }
@@ -147,6 +148,7 @@ fn startup_with_missing_threats_dir_fails_clearly() {
         data_dir: fixture.data_dir.clone(),
         debug_all: false,
         bundle_dir: None,
+        record_events: None,
     })
     .err()
     .expect("startup must fail when the threat directory is missing");

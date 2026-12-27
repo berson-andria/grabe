@@ -23,11 +23,12 @@ use grabe_policy::{
     SuppressionWatcher,
 };
 use grabe_watcher::WatcherEvent;
+use sha2::Digest;
 use std::{
     collections::VecDeque,
     fs,
     future::Future,
-    io,
+    io::{self, BufWriter, Write},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, SystemTime},
@@ -110,6 +111,12 @@ pub enum InitError {
         #[source]
         source: io::Error,
     },
+    #[error("failed to create event recording {path}: {source}")]
+    Recording {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
     #[error("refusing to overwrite existing log key {path}")]
     KeyExists { path: PathBuf },
     #[error("failed to create log key {path}: {source}")]
@@ -157,6 +164,7 @@ pub struct RunOptions {
     pub data_dir: PathBuf,
     pub debug_all: bool,
     pub bundle_dir: Option<PathBuf>,
+    pub record_events: Option<PathBuf>,
 }
 
 /// Errors raised during startup and while handling an event.
@@ -186,6 +194,12 @@ pub enum DaemonError {
     },
     #[error("failed to create data directory {path}: {source}")]
     DataDir {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("failed to create event recording {path}: {source}")]
+    Recording {
         path: PathBuf,
         #[source]
         source: io::Error,
@@ -237,6 +251,105 @@ pub struct Daemon {
     memory_ring_events: usize,
     debug_all: bool,
     configured_bundle_dir: Option<PathBuf>,
+    recorder: Option<EventRecorder>,
+    recording_meta: Option<RecordingMeta>,
+    recording_meta_path: Option<PathBuf>,
+}
+
+#[derive(serde::Serialize)]
+struct RecordingMeta {
+    version: &'static str,
+    config_sha256: String,
+    threats: Vec<ThreatHash>,
+    start_time: String,
+    end_time: Option<String>,
+    event_count: u64,
+    debug_mode: bool,
+    configured_bundle_dir: Option<PathBuf>,
+    watcher_bundle_dir: Option<PathBuf>,
+    tor_browser_version: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+struct ThreatHash {
+    name: String,
+    sha256: String,
+}
+
+fn write_meta(path: &Path, meta: &RecordingMeta) -> io::Result<()> {
+    let mut bytes = serde_json::to_vec_pretty(meta).map_err(io::Error::other)?;
+    bytes.push(b'\n');
+    fs::write(path, bytes)
+}
+
+fn meta_path(record_path: &Path) -> PathBuf {
+    let mut name = record_path.as_os_str().to_owned();
+    name.push(".meta.json");
+    PathBuf::from(name)
+}
+
+struct EventRecorder {
+    writer: Box<dyn Write + Send>,
+    events: u64,
+    errors: u64,
+    enabled: bool,
+}
+
+impl EventRecorder {
+    fn create(path: &Path) -> io::Result<Self> {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        #[cfg(windows)]
+        // TODO(windows-acl): restrict access to the recording file.
+        let _ = ();
+        let file = options.open(path)?;
+        Ok(Self::from_writer(BufWriter::new(file)))
+    }
+
+    fn from_writer(writer: impl Write + Send + 'static) -> Self {
+        Self {
+            writer: Box::new(writer),
+            events: 0,
+            errors: 0,
+            enabled: true,
+        }
+    }
+
+    /// Record replayable events only; HookHeartbeat is emitted every second and has no replay value.
+    fn record(&mut self, event: &RawEvent) {
+        if !self.enabled
+            || !matches!(
+                event.event_kind,
+                EventKind::ProcessSpawn | EventKind::EventLoss { .. }
+            )
+        {
+            return;
+        }
+        let result = serde_json::to_writer(&mut self.writer, event)
+            .and_then(|()| self.writer.write_all(b"\n").map_err(serde_json::Error::io));
+        if let Err(error) = result {
+            self.errors = self.errors.saturating_add(1);
+            self.enabled = false;
+            tracing::warn!(%error, "event recording disabled after a write failure");
+        } else {
+            self.events = self.events.saturating_add(1);
+        }
+    }
+
+    fn flush(&mut self) {
+        if self.enabled
+            && let Err(error) = self.writer.flush()
+        {
+            self.errors = self.errors.saturating_add(1);
+            self.enabled = false;
+            tracing::warn!(%error, "event recording disabled after a flush failure");
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -382,6 +495,49 @@ pub fn start(options: &RunOptions) -> Result<Daemon, DaemonError> {
     let suppression_events = suppression_watcher.subscribe_events();
 
     let (alerts, _) = broadcast::channel(256);
+    let recorder = options
+        .record_events
+        .as_deref()
+        .map(|path| {
+            EventRecorder::create(path).map_err(|source| DaemonError::Recording {
+                path: path.to_path_buf(),
+                source,
+            })
+        })
+        .transpose()?;
+    let recording_meta = if let Some(record_path) = &options.record_events {
+        let config_bytes = fs::read(&options.config).map_err(|source| DaemonError::Recording {
+            path: options.config.clone(),
+            source,
+        })?;
+        let meta = RecordingMeta {
+            version: env!("CARGO_PKG_VERSION"),
+            config_sha256: hex::encode(sha2::Sha256::digest(config_bytes)),
+            threats: initial_threats
+                .files
+                .iter()
+                .map(|file| ThreatHash {
+                    name: file.name.clone(),
+                    sha256: file.sha256.clone(),
+                })
+                .collect(),
+            start_time: Utc::now().to_rfc3339(),
+            end_time: None,
+            event_count: 0,
+            debug_mode: options.debug_all,
+            configured_bundle_dir: options.bundle_dir.clone(),
+            watcher_bundle_dir: None,
+            tor_browser_version: None,
+        };
+        write_meta(&meta_path(record_path), &meta).map_err(|source| DaemonError::Recording {
+            path: meta_path(record_path),
+            source,
+        })?;
+        Some(meta)
+    } else {
+        None
+    };
+
     Ok(Daemon {
         analyzer,
         logger,
@@ -403,6 +559,9 @@ pub fn start(options: &RunOptions) -> Result<Daemon, DaemonError> {
         memory_ring_events: config.daemon.memory_ring_events,
         debug_all: options.debug_all,
         configured_bundle_dir: options.bundle_dir.clone(),
+        recorder,
+        recording_meta,
+        recording_meta_path: options.record_events.as_deref().map(meta_path),
     })
 }
 
@@ -487,6 +646,9 @@ async fn run_loop_inner<S: EventSource, F: Future<Output = ()> + Send>(
         memory_ring_events,
         debug_all,
         configured_bundle_dir,
+        mut recorder,
+        mut recording_meta,
+        recording_meta_path,
         ..
     } = daemon;
 
@@ -529,6 +691,8 @@ async fn run_loop_inner<S: EventSource, F: Future<Output = ()> + Send>(
     }
     let stats_tick = tokio::time::interval(Duration::from_secs(60));
     tokio::pin!(stats_tick);
+    let recording_tick = tokio::time::interval(Duration::from_secs(1));
+    tokio::pin!(recording_tick);
 
     loop {
         tokio::select! {
@@ -539,6 +703,10 @@ async fn run_loop_inner<S: EventSource, F: Future<Output = ()> + Send>(
             },
             event = watcher_events.recv(), if watcher_open && !shutdown_requested => match event {
                 Some(WatcherEvent::ProcessAttached(attached)) => {
+                    if let Some(meta) = &mut recording_meta {
+                        meta.watcher_bundle_dir = Some(attached.bundle_dir.clone());
+                        meta.tor_browser_version = attached.version.clone();
+                    }
                     if let Some(flag_bundle_dir) = &configured_bundle_dir
                         && flag_bundle_dir != &attached.bundle_dir
                     {
@@ -639,6 +807,9 @@ async fn run_loop_inner<S: EventSource, F: Future<Output = ()> + Send>(
             }
             event = source.next() => match event {
                 Some(raw) => {
+                    if let Some(recorder) = &mut recorder {
+                        recorder.record(&raw);
+                    }
                     match raw.event_kind {
                         EventKind::EventLoss { count } => {
                             let now = Instant::now();
@@ -689,7 +860,7 @@ async fn run_loop_inner<S: EventSource, F: Future<Output = ()> + Send>(
                 }
                 None => break,
             },
-            _ = stats_tick.tick(), if !shutdown_requested && source.monitor_stats().is_some() => {
+            _ = stats_tick.tick(), if !shutdown_requested => {
                 if let Some(stats) = source.monitor_stats() {
                     tracing::info!(
                         events_seen = stats.events_seen,
@@ -698,10 +869,21 @@ async fn run_loop_inner<S: EventSource, F: Future<Output = ()> + Send>(
                         path_unmapped = stats.path_unmapped,
                         roots_skipped = stats.roots_skipped,
                         events_lost = stats.events_lost,
+                        recorded_events = recorder.as_ref().map_or(0, |r| r.events),
+                        recording_errors = recorder.as_ref().map_or(0, |r| r.errors),
                         "monitor event summary"
+                    );
+                } else {
+                    tracing::info!(
+                        recorded_events = recorder.as_ref().map_or(0, |r| r.events),
+                        recording_errors = recorder.as_ref().map_or(0, |r| r.errors),
+                        "event summary"
                     );
                 }
             },
+            _ = recording_tick.tick(), if recorder.is_some() => {
+                if let Some(recorder) = &mut recorder { recorder.flush(); }
+            }
         }
     }
 
@@ -713,8 +895,24 @@ async fn run_loop_inner<S: EventSource, F: Future<Output = ()> + Send>(
             path_unmapped = stats.path_unmapped,
             roots_skipped = stats.roots_skipped,
             events_lost = stats.events_lost,
+            recorded_events = recorder.as_ref().map_or(0, |r| r.events),
+            recording_errors = recorder.as_ref().map_or(0, |r| r.errors),
             "monitor shutdown summary"
         );
+    } else {
+        tracing::info!(
+            recorded_events = recorder.as_ref().map_or(0, |r| r.events),
+            recording_errors = recorder.as_ref().map_or(0, |r| r.errors),
+            "shutdown summary"
+        );
+    }
+    if let Some(recorder) = &mut recorder {
+        recorder.flush();
+    }
+    if let (Some(meta), Some(path)) = (&mut recording_meta, recording_meta_path) {
+        meta.end_time = Some(Utc::now().to_rfc3339());
+        meta.event_count = recorder.as_ref().map_or(0, |recorder| recorder.events);
+        write_meta_atomic(&path, meta).map_err(|source| DaemonError::Recording { path, source })?;
     }
     sink.flush()?;
     Ok(())
@@ -726,6 +924,14 @@ fn percentage(part: u64, total: u64) -> f64 {
     } else {
         (part as f64 / total as f64) * 100.0
     }
+}
+
+fn write_meta_atomic(path: &Path, meta: &RecordingMeta) -> io::Result<()> {
+    let mut temp = path.as_os_str().to_owned();
+    temp.push(format!(".{}.tmp", std::process::id()));
+    let temp = PathBuf::from(temp);
+    write_meta(&temp, meta)?;
+    fs::rename(&temp, path)
 }
 
 async fn append_resilient(
@@ -1296,6 +1502,122 @@ pub enum MockSourceError {
 /// Replays a JSONL file containing one [`RawEvent`] per line.
 pub struct MockSource {
     events: std::vec::IntoIter<RawEvent>,
+}
+
+#[cfg(test)]
+mod recording_tests {
+    use super::*;
+
+    #[test]
+    fn records_replayable_events_as_jsonl_and_skips_heartbeats() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("events.jsonl");
+        let mut recorder = EventRecorder::create(&path).unwrap();
+        let mut spawn = RawEvent::new(17, 3, 1000, 9, EventKind::ProcessSpawn);
+        spawn.set_cmdline("browser --private");
+        let loss = RawEvent::new(0, 0, 0, 10, EventKind::EventLoss { count: 4 });
+        let heartbeat = RawEvent::new(0, 0, 0, 11, EventKind::HookHeartbeat);
+        recorder.record(&spawn);
+        recorder.record(&heartbeat);
+        recorder.record(&loss);
+        recorder.flush();
+        assert_eq!(recorder.events, 2);
+        assert_eq!(fs::read_to_string(&path).unwrap().lines().count(), 2);
+        let replay = MockSource::from_jsonl(&path).unwrap();
+        let parsed = replay.events.collect::<Vec<_>>();
+        assert_eq!(parsed, vec![spawn, loss]);
+    }
+
+    #[test]
+    fn recording_file_is_exclusive() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("events.jsonl");
+        fs::write(&path, "keep me").unwrap();
+        let error = match EventRecorder::create(&path) {
+            Ok(_) => panic!("recording unexpectedly overwrote file"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(path).unwrap(), "keep me");
+    }
+
+    struct FailingWriter;
+    impl Write for FailingWriter {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::other("disk full"))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::other("disk full"))
+        }
+    }
+
+    #[test]
+    fn failing_writer_disables_recording_and_counts_error() {
+        let mut recorder = EventRecorder::from_writer(FailingWriter);
+        recorder.record(&RawEvent::new(2, 1, 0, 0, EventKind::ProcessSpawn));
+        recorder.record(&RawEvent::new(3, 1, 0, 1, EventKind::ProcessSpawn));
+        assert!(!recorder.enabled);
+        assert_eq!(recorder.errors, 1);
+        assert_eq!(recorder.events, 0);
+    }
+
+    #[tokio::test]
+    async fn recording_failure_does_not_stop_event_pipeline() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = directory.path().join("config.toml");
+        fs::write(&config, include_str!("../../../config/config.toml")).unwrap();
+        let threats = directory.path().join("threats");
+        fs::create_dir(&threats).unwrap();
+        let data = directory.path().join("data");
+        super::init(&data).unwrap();
+        let mut daemon = start(&RunOptions {
+            config,
+            threats,
+            data_dir: data.clone(),
+            debug_all: false,
+            bundle_dir: None,
+            record_events: None,
+        })
+        .unwrap();
+        let log_path = daemon.open_report().file.clone();
+        daemon.recorder = Some(EventRecorder::from_writer(FailingWriter));
+        let event = RawEvent::new(31, 1, 1000, 15, EventKind::ProcessSpawn);
+        let (_watcher_tx, watcher_rx) = mpsc::channel(1);
+        run_loop(daemon, MockSource::from_events(vec![event]), watcher_rx)
+            .await
+            .unwrap();
+        let log = fs::read_to_string(log_path).unwrap();
+        assert!(log.contains("ProcessSpawn"));
+    }
+
+    #[test]
+    fn sidecar_serializes_only_requested_fields_and_debug_mode() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("capture.jsonl.meta.json");
+        let meta = RecordingMeta {
+            version: "0.1.0",
+            config_sha256: "config-digest".into(),
+            threats: vec![ThreatHash {
+                name: "hashes.toml".into(),
+                sha256: "threat-digest".into(),
+            }],
+            start_time: "start".into(),
+            end_time: None,
+            event_count: 2,
+            debug_mode: true,
+            configured_bundle_dir: Some(PathBuf::from("/bundle")),
+            watcher_bundle_dir: Some(PathBuf::from("/bundle")),
+            tor_browser_version: Some("14.0".into()),
+        };
+        write_meta(&path, &meta).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(value["debug_mode"], true);
+        assert_eq!(value["event_count"], 2);
+        assert_eq!(value["end_time"], serde_json::Value::Null);
+        assert_eq!(value["tor_browser_version"], "14.0");
+        assert!(value.get("username").is_none());
+        assert_eq!(value.as_object().unwrap().len(), 10);
+    }
 }
 
 impl MockSource {

@@ -17,7 +17,25 @@ static BUNDLE_DIR_WARNING: Once = Once::new();
 
 /// Add executable provenance signals to the running score.
 pub fn check(event: &RawEvent, config: &Config, ctx: &AnalyzerContext, scorer: &mut Scorer<'_>) {
-    check_at(event, config, ctx, scorer, SystemTime::now());
+    check_with_filesystem(event, config, ctx, scorer, true);
+}
+
+/// Apply lexical bundle containment and optionally the recent-file signal.
+pub fn check_with_filesystem(
+    event: &RawEvent,
+    config: &Config,
+    ctx: &AnalyzerContext,
+    scorer: &mut Scorer<'_>,
+    filesystem_signals: bool,
+) {
+    check_at(
+        event,
+        config,
+        ctx,
+        scorer,
+        SystemTime::now(),
+        filesystem_signals,
+    );
 }
 
 fn check_at(
@@ -26,6 +44,7 @@ fn check_at(
     ctx: &AnalyzerContext,
     scorer: &mut Scorer<'_>,
     now: SystemTime,
+    filesystem_signals: bool,
 ) {
     if event.event_kind != EventKind::ProcessSpawn {
         return;
@@ -51,6 +70,9 @@ fn check_at(
         }
     }
 
+    if !filesystem_signals {
+        return;
+    }
     let Ok(metadata) = std::fs::metadata(exe) else {
         return;
     };
@@ -157,6 +179,7 @@ mod tests {
             &AnalyzerContext { bundle_dir },
             &mut scorer,
             now,
+            true,
         );
         classified.score
     }
@@ -232,6 +255,28 @@ mod tests {
             ),
             config.weights.l1_recent_exe
         );
+    }
+
+    #[test]
+    fn filesystem_option_gates_recent_metadata_read() {
+        let bundle = tempfile::tempdir().unwrap();
+        let exe = tempfile::NamedTempFile::new_in(bundle.path()).unwrap();
+        let event = event(exe.path(), 7);
+        let config = config();
+        for (enabled, expected) in [(false, 0.0), (true, config.weights.l1_recent_exe)] {
+            let mut classified = ClassifiedEvent::new(1, event.clone());
+            let mut scorer = Scorer::new(&mut classified, &config);
+            check_with_filesystem(
+                &event,
+                &config,
+                &AnalyzerContext {
+                    bundle_dir: Some(bundle.path().to_path_buf()),
+                },
+                &mut scorer,
+                enabled,
+            );
+            assert_eq!(classified.score, expected);
+        }
     }
 
     #[test]

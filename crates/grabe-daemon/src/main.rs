@@ -42,6 +42,9 @@ enum Command {
         /// Register a Tor Browser bundle directory before attaching.
         #[arg(long)]
         bundle_dir: Option<PathBuf>,
+        /// Tee replayable RawEvent JSONL to a new, exclusive file.
+        #[arg(long, value_name = "FILE")]
+        record_events: Option<PathBuf>,
     },
 }
 
@@ -65,6 +68,7 @@ fn main() -> Result<()> {
             mock_events,
             debug_forward_all,
             bundle_dir,
+            record_events,
         } => {
             let options = RunOptions {
                 config,
@@ -72,6 +76,7 @@ fn main() -> Result<()> {
                 data_dir: data_dir.unwrap_or_else(default_data_dir),
                 debug_all: debug_forward_all,
                 bundle_dir: bundle_dir.clone(),
+                record_events: record_events.clone(),
             };
             if debug_forward_all {
                 tracing::warn!(
@@ -148,6 +153,7 @@ mod tests {
             mock_events,
             debug_forward_all,
             bundle_dir,
+            record_events,
             ..
         } = cli.command
         else {
@@ -156,6 +162,7 @@ mod tests {
         assert_eq!(mock_events, Some(PathBuf::from("events.jsonl")));
         assert!(debug_forward_all);
         assert_eq!(bundle_dir, Some(PathBuf::from("C:/Tor Browser")));
+        assert_eq!(record_events, None);
     }
 }
 

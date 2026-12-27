@@ -47,6 +47,7 @@ impl Fixture {
             data_dir: self.data.clone(),
             debug_all: false,
             bundle_dir: None,
+            record_events: None,
         })
         .unwrap()
     }

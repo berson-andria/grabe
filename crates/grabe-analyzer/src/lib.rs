@@ -24,6 +24,20 @@ pub struct AnalyzerContext {
     pub bundle_dir: Option<PathBuf>,
 }
 
+/// Optional analyzer signals that may touch the local filesystem.
+#[derive(Debug, Clone, Copy)]
+pub struct AnalyzerOptions {
+    pub filesystem_signals: bool,
+}
+
+impl Default for AnalyzerOptions {
+    fn default() -> Self {
+        Self {
+            filesystem_signals: true,
+        }
+    }
+}
+
 /// The stateful classification engine.
 #[derive(Clone)]
 pub struct Analyzer {
@@ -31,6 +45,7 @@ pub struct Analyzer {
     ctx: Arc<RwLock<AnalyzerContext>>,
     threats: Arc<threats::ThreatSet>,
     hash_cache: Arc<l0_hash::HashCache>,
+    options: AnalyzerOptions,
 }
 
 /// Errors raised while evaluating an event.
@@ -47,11 +62,22 @@ impl Analyzer {
         ctx: AnalyzerContext,
         threats: Arc<threats::ThreatSet>,
     ) -> Self {
+        Self::with_options(config, ctx, threats, AnalyzerOptions::default())
+    }
+
+    /// Create an analyzer with explicit filesystem signal settings.
+    pub fn with_options(
+        config: Arc<Config>,
+        ctx: AnalyzerContext,
+        threats: Arc<threats::ThreatSet>,
+        options: AnalyzerOptions,
+    ) -> Self {
         Self {
             config,
             ctx: Arc::new(RwLock::new(ctx)),
             threats,
             hash_cache: Arc::new(l0_hash::HashCache::default()),
+            options,
         }
     }
 
@@ -89,15 +115,19 @@ impl Analyzer {
         let event = classified.event.clone();
         {
             let mut scorer = scorer::Scorer::new(&mut classified, &self.config);
-            let mut critical = l0::check(
-                &event,
-                Arc::clone(&self.threats),
-                &self.config,
-                Arc::clone(&self.hash_cache),
-                &mut scorer,
-            )
-            .await
-            .map_err(AnalyzerError::from)?;
+            let mut critical = if self.options.filesystem_signals {
+                l0::check(
+                    &event,
+                    Arc::clone(&self.threats),
+                    &self.config,
+                    Arc::clone(&self.hash_cache),
+                    &mut scorer,
+                )
+                .await
+                .map_err(AnalyzerError::from)?
+            } else {
+                false
+            };
             if !critical && event.event_kind == EventKind::ProcessSpawn {
                 critical = l0_structural::check(&event, &self.threats, &mut scorer);
             }
@@ -109,7 +139,13 @@ impl Analyzer {
                     .ctx
                     .read()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                l1::check(&event, &self.config, &ctx, &mut scorer);
+                l1::check_with_filesystem(
+                    &event,
+                    &self.config,
+                    &ctx,
+                    &mut scorer,
+                    self.options.filesystem_signals,
+                );
                 l3a::check(&event, &self.threats, &mut scorer);
             }
         }
@@ -650,6 +686,61 @@ mod tests {
         assert!(!classified.tags.contains(ThreatTags::UNRESOLVED));
         assert_eq!(classified.score, 0.0);
         assert!(classified.matched_rules.is_empty());
+    }
+
+    #[tokio::test]
+    async fn filesystem_signals_disabled_skips_hash_and_recent_file_but_keeps_lexical_bundle_check()
+    {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("hashes.toml"),
+            format!(
+                "[[hash]]\nid='H001'\nsha256='{}'\nseverity='high'\n",
+                "0".repeat(64)
+            ),
+        )
+        .unwrap();
+        let threats = Arc::new(threats::ThreatSet::load_dir(directory.path()).unwrap().0);
+        let missing = directory.path().join("missing.exe");
+        let disabled = Analyzer::with_options(
+            Arc::new(Config::default()),
+            AnalyzerContext {
+                bundle_dir: Some(directory.path().to_path_buf()),
+            },
+            Arc::clone(&threats),
+            AnalyzerOptions {
+                filesystem_signals: false,
+            },
+        );
+        let result = disabled
+            .classify(1, process_event("", &missing.to_string_lossy()))
+            .await
+            .unwrap();
+        assert!(!result.tags.contains(ThreatTags::HASH_UNAVAILABLE));
+        assert_eq!(result.score, 0.0);
+
+        let outside = tempfile::NamedTempFile::new().unwrap();
+        let mut outside_event = process_event("", &outside.path().to_string_lossy());
+        outside_event.set_exe_path(&outside.path().to_string_lossy());
+        let result = disabled.classify(2, outside_event).await.unwrap();
+        assert_eq!(
+            result.score,
+            Config::default().weights.l1_exe_outside_bundle
+        );
+
+        let enabled = Analyzer::with_options(
+            Arc::new(Config::default()),
+            AnalyzerContext::default(),
+            threats,
+            AnalyzerOptions {
+                filesystem_signals: true,
+            },
+        );
+        let result = enabled
+            .classify(3, process_event("", &missing.to_string_lossy()))
+            .await
+            .unwrap();
+        assert!(result.tags.contains(ThreatTags::HASH_UNAVAILABLE));
     }
 
     #[tokio::test]
