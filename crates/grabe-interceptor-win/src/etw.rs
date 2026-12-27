@@ -139,6 +139,7 @@ pub struct MonitorStats {
     pub events_lost: u64,
     pub path_unmapped: u64,
     pub roots_skipped: u64,
+    pub children_accepted_via_tombstone: u64,
 }
 
 #[derive(Default)]
@@ -148,6 +149,7 @@ struct MonitorStatsCounters {
     events_lost: AtomicU64,
     path_unmapped: AtomicU64,
     roots_skipped: AtomicU64,
+    children_accepted_via_tombstone: AtomicU64,
     locally_dropped: AtomicU64,
 }
 
@@ -159,6 +161,9 @@ impl MonitorStatsCounters {
             events_lost: self.events_lost.load(Ordering::Relaxed),
             path_unmapped: self.path_unmapped.load(Ordering::Relaxed),
             roots_skipped: self.roots_skipped.load(Ordering::Relaxed),
+            children_accepted_via_tombstone: self
+                .children_accepted_via_tombstone
+                .load(Ordering::Relaxed),
         }
     }
 }
@@ -604,6 +609,7 @@ fn supervise_session(
     errors: UnboundedSender<MonitorError>,
 ) {
     let mut last_reported_lost = 0u64;
+    let mut last_summary = Instant::now();
     loop {
         thread::sleep(Duration::from_secs(1));
         if shutdown.load(Ordering::Acquire) || CTRL_STOP_REQUESTED.load(Ordering::Acquire) {
@@ -642,6 +648,16 @@ fn supervise_session(
             + u64::from(properties.properties.LogBuffersLost)
             + u64::from(properties.properties.RealTimeBuffersLost);
         let local_lost = stats.locally_dropped.load(Ordering::Acquire);
+        if last_summary.elapsed() >= Duration::from_secs(60) {
+            tracing::info!(
+                events_seen = stats.events_seen.load(Ordering::Relaxed),
+                children_accepted_via_tombstone = stats
+                    .children_accepted_via_tombstone
+                    .load(Ordering::Relaxed),
+                "ETW monitor 60s summary"
+            );
+            last_summary = Instant::now();
+        }
         let total_lost = etw_lost.saturating_add(local_lost);
         if total_lost > last_reported_lost {
             let delta = total_lost - last_reported_lost;
@@ -777,11 +793,12 @@ fn process_start_event(record: &EVENT_RECORD, state: &CallbackState) {
         &state.stats,
         &process_image,
     );
-    let (in_scope, parent_exe) = match state.scope.lock() {
+    let (in_scope, parent_exe, via_tombstone) = match state.scope.lock() {
         Ok(mut scope) => scope.process_start(
             captured.pid,
             captured.parent_pid,
             captured.creation_time,
+            captured.timestamp_ns,
             &process_image,
         ),
         Err(_) => {
@@ -791,6 +808,12 @@ fn process_start_event(record: &EVENT_RECORD, state: &CallbackState) {
     };
     if !in_scope {
         return;
+    }
+    if via_tombstone {
+        state
+            .stats
+            .children_accepted_via_tombstone
+            .fetch_add(1, Ordering::Relaxed);
     }
     state.stats.events_seen.fetch_add(1, Ordering::Relaxed);
     let permit = match Arc::clone(&state.lookup_permits).try_acquire_owned() {
@@ -877,8 +900,9 @@ fn process_stop_event(record: &EVENT_RECORD, state: &CallbackState) {
             return;
         }
     };
+    let stop_timestamp_ns = filetime_to_unix_ns(record.EventHeader.TimeStamp);
     match state.scope.lock() {
-        Ok(mut scope) => scope.process_stop(pid, creation_time),
+        Ok(mut scope) => scope.process_stop(pid, creation_time, stop_timestamp_ns),
         Err(_) => report_callback_error(state, MonitorError::TrackingStateUnavailable),
     }
 }

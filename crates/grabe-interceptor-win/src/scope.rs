@@ -1,20 +1,36 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::time::{Duration, Instant};
+
+pub(crate) const TOMBSTONE_RETENTION: Duration = Duration::from_secs(10);
+pub(crate) const TOMBSTONE_CAP: usize = 1024;
 
 #[derive(Default)]
 pub(crate) struct ProcessScope {
     tracked: HashMap<(u32, u64), TrackedProcess>,
+    tombstones: VecDeque<Tombstone>,
     debug_all: bool,
     bundle_dirs: Vec<String>,
 }
 
 struct TrackedProcess {
     image_path: String,
+    start_timestamp_ns: u64,
+}
+
+struct Tombstone {
+    pid: u32,
+    creation_time: u64,
+    image_path: String,
+    start_timestamp_ns: u64,
+    stop_timestamp_ns: u64,
+    retained_at: Instant,
 }
 
 impl ProcessScope {
     pub(crate) fn new(debug_all: bool) -> Self {
         Self {
             tracked: HashMap::new(),
+            tombstones: VecDeque::new(),
             debug_all,
             bundle_dirs: Vec::new(),
         }
@@ -25,6 +41,7 @@ impl ProcessScope {
             (pid, creation_time),
             TrackedProcess {
                 image_path: String::new(),
+                start_timestamp_ns: creation_timestamp_ns(creation_time),
             },
         );
     }
@@ -43,16 +60,55 @@ impl ProcessScope {
         pid: u32,
         parent_pid: u32,
         creation_time: u64,
+        timestamp_ns: u64,
         image_path: &str,
-    ) -> (bool, Option<String>) {
+    ) -> (bool, Option<String>, bool) {
+        self.process_start_at(
+            pid,
+            parent_pid,
+            creation_time,
+            timestamp_ns,
+            image_path,
+            Instant::now(),
+        )
+    }
+
+    fn process_start_at(
+        &mut self,
+        pid: u32,
+        parent_pid: u32,
+        creation_time: u64,
+        timestamp_ns: u64,
+        image_path: &str,
+        now: Instant,
+    ) -> (bool, Option<String>, bool) {
+        self.prune_tombstones(now);
         let parent = self
             .tracked
             .iter()
-            .filter(|((tracked_pid, parent_start), _)| {
-                *tracked_pid == parent_pid && *parent_start < creation_time
+            .filter(|((tracked_pid, parent_start), process)| {
+                *tracked_pid == parent_pid
+                    && *parent_start < creation_time
+                    && process.start_timestamp_ns < timestamp_ns
             })
             .max_by_key(|((_, parent_start), _)| *parent_start)
             .map(|(_, parent)| parent.image_path.clone());
+        let tombstone_parent = if parent.is_none() {
+            self.tombstones
+                .iter()
+                .filter(|t| {
+                    t.pid == parent_pid
+                        && t.creation_time < creation_time
+                        && t.start_timestamp_ns < timestamp_ns
+                        && timestamp_ns <= t.stop_timestamp_ns
+                })
+                .max_by_key(|t| t.creation_time)
+                .map(|t| t.image_path.clone())
+        } else {
+            None
+        };
+        let via_tombstone = tombstone_parent.is_some();
+        let parent = parent.or(tombstone_parent);
         let has_tracked_parent = parent.is_some();
         let parent_exe = parent.filter(|path| !path.is_empty());
         self.tracked
@@ -67,14 +123,43 @@ impl ProcessScope {
                 (pid, creation_time),
                 TrackedProcess {
                     image_path: image_path.to_owned(),
+                    start_timestamp_ns: timestamp_ns,
                 },
             );
         }
-        (in_scope, parent_exe)
+        (in_scope, parent_exe, in_scope && via_tombstone)
     }
 
-    pub(crate) fn process_stop(&mut self, pid: u32, creation_time: u64) {
-        self.tracked.remove(&(pid, creation_time));
+    fn prune_tombstones(&mut self, now: Instant) {
+        self.tombstones
+            .retain(|t| now.saturating_duration_since(t.retained_at) <= TOMBSTONE_RETENTION);
+        while self.tombstones.len() > TOMBSTONE_CAP {
+            self.tombstones.pop_front();
+        }
+    }
+
+    pub(crate) fn process_stop(&mut self, pid: u32, creation_time: u64, stop_timestamp_ns: u64) {
+        self.process_stop_at(pid, creation_time, stop_timestamp_ns, Instant::now());
+    }
+
+    fn process_stop_at(
+        &mut self,
+        pid: u32,
+        creation_time: u64,
+        stop_timestamp_ns: u64,
+        now: Instant,
+    ) {
+        if let Some(process) = self.tracked.remove(&(pid, creation_time)) {
+            self.tombstones.push_back(Tombstone {
+                pid,
+                creation_time,
+                image_path: process.image_path,
+                start_timestamp_ns: process.start_timestamp_ns,
+                stop_timestamp_ns,
+                retained_at: now,
+            });
+            self.prune_tombstones(now);
+        }
     }
 }
 
@@ -129,6 +214,17 @@ fn path_is_within(image: &str, dir: &str) -> bool {
             .is_some_and(|suffix| suffix.starts_with('\\'))
 }
 
+fn creation_timestamp_ns(creation_time: u64) -> u64 {
+    const FILETIME_UNIX_EPOCH: u64 = 116_444_736_000_000_000;
+    if creation_time >= FILETIME_UNIX_EPOCH {
+        creation_time
+            .saturating_sub(FILETIME_UNIX_EPOCH)
+            .saturating_mul(100)
+    } else {
+        creation_time
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -138,68 +234,178 @@ mod tests {
         let mut scope = ProcessScope::new(false);
         scope.add_root(10, 100);
 
-        assert!(scope.process_start(11, 10, 110, "parent.exe").0);
-        assert!(scope.process_start(12, 11, 120, "child.exe").0);
-        scope.process_stop(10, 100);
-        assert!(scope.process_start(13, 12, 130, "grandchild.exe").0);
-        assert!(!scope.process_start(14, 10, 140, "late-child.exe").0);
+        assert!(scope.process_start(11, 10, 110, 110, "parent.exe").0);
+        assert!(scope.process_start(12, 11, 120, 120, "child.exe").0);
+        scope.process_stop(10, 100, 115);
+        assert!(scope.process_start(13, 12, 130, 130, "grandchild.exe").0);
+        assert!(!scope.process_start(14, 10, 140, 140, "late-child.exe").0);
     }
 
     #[test]
     fn stopped_pid_reuser_and_its_child_are_not_tracked() {
         let mut scope = ProcessScope::new(false);
         scope.add_root(10, 100);
-        assert!(scope.process_start(11, 10, 110, "old.exe").0);
-        scope.process_stop(11, 110);
-        assert!(!scope.process_start(11, 99, 210, "reused.exe").0);
-        assert!(!scope.process_start(12, 11, 220, "unrelated-child.exe").0);
+        assert!(scope.process_start(11, 10, 110, 110, "old.exe").0);
+        scope.process_stop(11, 110, 150);
+        assert!(!scope.process_start(11, 99, 210, 210, "reused.exe").0);
+        assert!(
+            !scope
+                .process_start(12, 11, 220, 220, "unrelated-child.exe")
+                .0
+        );
     }
 
     #[test]
     fn parent_must_have_started_before_the_child() {
         let mut scope = ProcessScope::new(false);
         scope.add_root(10, 200);
-        assert!(!scope.process_start(11, 10, 150, "out-of-order-child.exe").0);
+        assert!(
+            !scope
+                .process_start(11, 10, 150, 150, "out-of-order-child.exe")
+                .0
+        );
+    }
+
+    #[test]
+    fn out_of_order_stop_then_earlier_child_start_uses_event_timestamps() {
+        let mut scope = ProcessScope::new(false);
+        scope.add_root(10, 100);
+        assert!(scope.process_start(11, 10, 110, 110, "parent.exe").0);
+        scope.process_stop(11, 110, 130);
+        let (accepted, _, via_tombstone) = scope.process_start(12, 11, 120, 120, "child.exe");
+        assert!(accepted);
+        assert!(via_tombstone);
+    }
+
+    #[test]
+    fn child_timestamp_after_parent_stop_is_rejected() {
+        let mut scope = ProcessScope::new(false);
+        scope.add_root(10, 100);
+        assert!(scope.process_start(11, 10, 110, 110, "parent.exe").0);
+        scope.process_stop(11, 110, 120);
+        assert!(!scope.process_start(12, 11, 130, 130, "late.exe").0);
+    }
+
+    #[test]
+    fn tombstone_expires_and_pid_reuse_is_unrelated() {
+        let mut scope = ProcessScope::new(false);
+        let start = Instant::now();
+        scope.add_root(10, 100);
+        assert!(scope.process_start(11, 10, 110, 110, "old.exe").0);
+        scope.process_stop_at(11, 110, 130, start);
+        let (accepted, _, via) = scope.process_start_at(
+            12,
+            11,
+            120,
+            120,
+            "child.exe",
+            start + TOMBSTONE_RETENTION + Duration::from_millis(1),
+        );
+        assert!(!accepted);
+        assert!(!via);
+        assert!(
+            !scope
+                .process_start_at(
+                    11,
+                    99,
+                    210,
+                    210,
+                    "reused.exe",
+                    start + TOMBSTONE_RETENTION + Duration::from_millis(1)
+                )
+                .0
+        );
+        assert!(
+            !scope
+                .process_start_at(
+                    12,
+                    11,
+                    220,
+                    220,
+                    "reused-unrelated-child.exe",
+                    start + TOMBSTONE_RETENTION + Duration::from_millis(1)
+                )
+                .0
+        );
+    }
+
+    #[test]
+    fn tombstone_count_is_capped() {
+        let mut scope = ProcessScope::new(false);
+        for index in 1..=(TOMBSTONE_CAP as u32 + 1) {
+            scope.add_root(index, u64::from(index) * 10);
+            assert!(
+                scope
+                    .process_start(
+                        index + 10_000,
+                        index,
+                        u64::from(index) * 10 + 1,
+                        u64::from(index) * 10 + 1,
+                        "p.exe"
+                    )
+                    .0
+            );
+            scope.process_stop(
+                index + 10_000,
+                u64::from(index) * 10 + 1,
+                u64::from(index) * 10 + 5,
+            );
+        }
+        assert_eq!(scope.tombstones.len(), TOMBSTONE_CAP);
+        assert!(
+            !scope
+                .process_start(
+                    TOMBSTONE_CAP as u32 + 20_001,
+                    10_001,
+                    200_020,
+                    200_020,
+                    "evicted-child.exe"
+                )
+                .0
+        );
     }
 
     #[test]
     fn reused_pid_from_an_untracked_parent_leaves_the_tree() {
         let mut scope = ProcessScope::new(false);
         scope.add_root(10, 100);
-        assert!(scope.process_start(11, 10, 110, "child.exe").0);
-        scope.process_stop(11, 110);
+        assert!(scope.process_start(11, 10, 110, 110, "child.exe").0);
+        scope.process_stop(11, 110, 150);
 
-        assert!(!scope.process_start(11, 99, 210, "reused.exe").0);
-        assert!(!scope.process_start(12, 11, 220, "orphan.exe").0);
+        assert!(!scope.process_start(11, 99, 210, 210, "reused.exe").0);
+        assert!(!scope.process_start(12, 11, 220, 220, "orphan.exe").0);
     }
 
     #[test]
     fn debug_all_tracks_every_process_start() {
         let mut scope = ProcessScope::new(true);
-        assert!(scope.process_start(22, 21, 220, "child.exe").0);
+        assert!(scope.process_start(22, 21, 220, 220, "child.exe").0);
     }
 
     #[test]
     fn parent_image_is_returned_only_for_a_tracked_parent() {
         let mut scope = ProcessScope::new(false);
         scope.add_root(10, 100);
-        assert!(scope.process_start(11, 10, 110, r"C:\parent.exe").0);
+        assert!(scope.process_start(11, 10, 110, 110, r"C:\parent.exe").0);
 
         assert_eq!(
-            scope.process_start(12, 11, 120, "child.exe").1.as_deref(),
+            scope
+                .process_start(12, 11, 120, 120, "child.exe")
+                .1
+                .as_deref(),
             Some(r"C:\parent.exe")
         );
-        assert_eq!(scope.process_start(13, 99, 130, "orphan.exe").1, None);
+        assert_eq!(scope.process_start(13, 99, 130, 130, "orphan.exe").1, None);
     }
 
     #[test]
     fn child_keeps_parent_image_snapshot_after_parent_exit() {
         let mut scope = ProcessScope::new(false);
         scope.add_root(10, 100);
-        assert!(scope.process_start(11, 10, 110, "parent.exe").0);
+        assert!(scope.process_start(11, 10, 110, 110, "parent.exe").0);
 
-        let (in_scope, parent_exe) = scope.process_start(12, 11, 120, "child.exe");
-        scope.process_stop(11, 110);
+        let (in_scope, parent_exe, _) = scope.process_start(12, 11, 120, 120, "child.exe");
+        scope.process_stop(11, 110, 130);
 
         assert!(in_scope);
         assert_eq!(parent_exe.as_deref(), Some("parent.exe"));
@@ -210,7 +416,7 @@ mod tests {
         let mut scope = ProcessScope::new(false);
         scope.add_root(10, 100);
 
-        assert_eq!(scope.process_start(11, 10, 110, "child.exe").1, None);
+        assert_eq!(scope.process_start(11, 10, 110, 110, "child.exe").1, None);
     }
 
     #[test]
@@ -219,24 +425,28 @@ mod tests {
         scope.add_bundle_dir(r"\\?\C:\Tor Browser\.");
         assert!(
             scope
-                .process_start(10, 1, 100, r"c:\tor browser\firefox.exe")
+                .process_start(10, 1, 100, 100, r"c:\tor browser\firefox.exe")
                 .0
         );
-        scope.process_stop(10, 100);
+        scope.process_stop(10, 100, 105);
         assert!(
             scope
-                .process_start(11, 10, 110, r"c:\tor browser\child.exe")
-                .0
-        );
-        assert!(!scope.process_start(11, 1, 110, r"C:\Tor Browser2\x.exe").0);
-        assert!(
-            scope
-                .process_start(14, 1, 140, r"C:\..\Tor Browser\normalized.exe")
+                .process_start(11, 10, 110, 110, r"c:\tor browser\child.exe")
                 .0
         );
         assert!(
             !scope
-                .process_start(12, 1, 120, r"C:\Other\..\Tor Browser2\x.exe")
+                .process_start(11, 1, 110, 110, r"C:\Tor Browser2\x.exe")
+                .0
+        );
+        assert!(
+            scope
+                .process_start(14, 1, 140, 140, r"C:\..\Tor Browser\normalized.exe")
+                .0
+        );
+        assert!(
+            !scope
+                .process_start(12, 1, 120, 120, r"C:\Other\..\Tor Browser2\x.exe")
                 .0
         );
     }
@@ -246,14 +456,14 @@ mod tests {
         let mut scope = ProcessScope::new(false);
         let skipped = add_roots(&mut scope, [999], |_| None);
         assert_eq!(skipped, 1);
-        assert!(!scope.process_start(1, 999, 10, "outside.exe").0);
+        assert!(!scope.process_start(1, 999, 10, 10, "outside.exe").0);
 
         let mut empty_scope = ProcessScope::new(false);
         assert_eq!(add_roots(&mut empty_scope, [], |_| None), 0);
-        assert!(!empty_scope.process_start(2, 1, 20, "outside.exe").0);
+        assert!(!empty_scope.process_start(2, 1, 20, 20, "outside.exe").0);
         assert!(
             ProcessScope::new(true)
-                .process_start(2, 1, 20, "anything.exe")
+                .process_start(2, 1, 20, 20, "anything.exe")
                 .0
         );
     }
@@ -261,9 +471,9 @@ mod tests {
     #[test]
     fn root_can_be_added_after_tracking_starts() {
         let mut scope = ProcessScope::new(false);
-        assert!(!scope.process_start(2, 1, 20, "before.exe").0);
+        assert!(!scope.process_start(2, 1, 20, 20, "before.exe").0);
         scope.add_root(10, 100);
-        assert!(scope.process_start(11, 10, 110, "after.exe").0);
+        assert!(scope.process_start(11, 10, 110, 110, "after.exe").0);
     }
 
     #[test]
@@ -272,7 +482,7 @@ mod tests {
         for index in 0..6 {
             scope.add_bundle_dir(&format!(r"C:\bundle{index}"));
         }
-        assert!(scope.process_start(1, 0, 1, r"C:\bundle3\firefox.exe").0);
-        assert!(!scope.process_start(2, 0, 2, r"C:\bundle4\firefox.exe").0);
+        assert!(scope.process_start(1, 0, 1, 1, r"C:\bundle3\firefox.exe").0);
+        assert!(!scope.process_start(2, 0, 2, 2, r"C:\bundle4\firefox.exe").0);
     }
 }

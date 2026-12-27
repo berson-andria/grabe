@@ -1,8 +1,8 @@
-#![cfg(target_os = "windows")]
-
 mod scope;
 
+#[cfg(target_os = "windows")]
 pub use etw::{EtwMonitor, MonitorConfig, MonitorError, MonitorStats, MonitorStatsHandle};
+#[cfg(target_os = "windows")]
 mod etw;
 
 use grabe_events::{EventKind, RawEvent};
