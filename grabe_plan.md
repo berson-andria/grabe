@@ -206,7 +206,13 @@ bundle directory is an automatic root. Roots and bundle directories can be added
 Dead or unqueryable roots are skipped and counted; they do not make monitor startup fatal.
 Children of tracked processes remain tracked after the parent exits so late ETW child-start
 events stay in scope. Process-start and process-stop events carry creation times. Bundle-path
-rooting avoids requiring a particular launcher PID to be available as a root (D14). The Linux
+rooting avoids requiring a particular launcher PID to be available as a root (D14). PID
+reuse is guarded by keying tracked entries by `(pid, creation_time)`: a child may use a tracked
+parent only when the parent's creation time is earlier than the child's; a new start removes
+older tracked entries with the same PID before inserting the new `(pid, creation_time)` entry;
+a stop removes only the matching pair. This keeps a reused PID from inheriting an old tree.
+The launcher timing was observed about one second in one run (attach 16:11:17.39, exit
+16:11:18.38); this is an observation from that run, not a general timing guarantee. The Linux
 design remains cgroup/session id plus the parent chain.
 
 **Windows notes:**
@@ -214,6 +220,8 @@ design remains cgroup/session id plus the parent chain.
 - `RawEvent.calling_address` is `0`, so L2 is unavailable through Windows ETW.
 - Command-line lookup is best-effort; short-lived or inaccessible processes can lose it and
   receive the `CMDLINE_UNAVAILABLE` tag (D15).
+- The bounded process query is the only command-line source currently implemented. A second
+  source (for example process-creation audit events or a kernel hook) remains unimplemented.
 - ETW is observe-only; Detours is not used.
 
 #### 4.1.2 Analyzer
@@ -485,6 +493,10 @@ Applies the final decision: `ALLOW`, `DETONATE`, `ALERT`, or (opt-in) `BLOCK`.
   `exe_path` and `parent_exe` 512 bytes). In that case `decide()` returns the normal,
   unsuppressed decision and the score is unchanged — otherwise two different originals
   sharing a truncated prefix could be silenced by one suppression.
+  At load, entries with empty `exe_path` or `parent_exe`, a hash of an empty command line,
+  malformed command-line hashes, or invalid lifetimes are rejected; expired valid entries
+  are pruned. At match time, empty/unknown command-line or parent fields, unavailable
+  command lines and truncated matched fields prevent a match.
 - **Lockdown mode** (opt-in): stricter thresholds (Detonate band becomes Block, Alert
   threshold drops to 0.5). Whether lockdown should instead be a default-deny mode is
   open — see §12 D4.
@@ -593,9 +605,11 @@ Every weight and threshold in these documents is an **initial guess**. The harne
 turns guesses into numbers; without it Phase 1 tuning has nothing to run on.
 
 - **Recorder (planned):** capture `RawEvent` streams from real benign Tor Browser sessions
-  (opt-in, local only, redactable) into JSONL.
+  (opt-in, local only, redactable) into JSONL plus a sidecar metadata file. Debug recordings
+  are refused.
 - **Replay (planned):** feed a recorded or fixture stream through Analyzer + Policy with a
-  chosen `threats/` and `config.toml`, offline and deterministic.
+  chosen `threats/` and `config.toml`, offline and deterministic, with `filesystem_signals=false`.
+  The recorder and replay behavior do not exist in the repository yet.
 - **Reports:** score histogram, **gray-zone rate**, per-rule hit counts, list of benign events
   that scored ≥ 0.2 (false-positive candidates), and the **miss rate** on exploit corpora.
 - **Corpora:** (1) recorded benign sessions, (2) known exploit payload fixtures, (3) a
@@ -835,8 +849,8 @@ sequenceDiagram
 | D11 | Log key, anchor and storage | Random 32-byte root-only key + hash chain. Anchor (TPM / off-box checkpoint) and encryption at rest later | Phase 4 |
 | D12 | Script-content inspection scope | ≤ 64 KiB, only files executed/interpreted within the Correlator window or named in interpreter arguments | Phase 2 |
 | D13 | Does a lone L1 "recent exe" (+0.2) reach Detonate? | Yes, by the exact bands (`0.2 ≤ score`); check the gray-zone rate in replay and adjust the weight, not the band | Phase 1 replay |
-| D14 | How should Windows scope survive the Firefox launcher exit? | Treat any process image inside the registered Tor Browser bundle directory as an auto-root; roots and bundle directories can be added at runtime. This avoids depending on PID restart tracking for the launcher. | Windows attach/restart observations |
-| D15 | How should Windows recover command lines missed for short-lived processes? | Investigate Windows process-creation audit events or a kernel hook as a second source. Interim option: add a weight for interpreters whose command line is unreadable; decide after replay data. | Replay data and Windows event-source spike |
+| D14 | How should Windows scope survive the Firefox launcher exit? | Treat any process image inside the registered Tor Browser bundle directory as an auto-root; roots and bundle directories can be added at runtime. The launcher timing was observed about one second in one run (attach 16:11:17.39, exit 16:11:18.38); this is not a general timing claim. | Windows attach/restart observations |
+| D15 | How should Windows recover command lines missed for short-lived processes? | The current bounded process query is best-effort. Investigate Windows process-creation audit events or a kernel hook as a second source. Interim option: add a weight for interpreters whose command line is unreadable; decide after replay data. | Replay data and Windows event-source spike |
 | D16 | How should FileWrite and SocketConnect carry matching inputs? | Add a `target` field to `RawEvent` for file-write paths and socket destinations. Domain IOCs also need a DNS event source. | Before L0 evaluates file-write rules or socket IOCs |
 | D17 | How should the Windows audit key be protected? | Run as a Windows service identity with a restricted ACL; Phase 4. | Phase 4 hardening |
 

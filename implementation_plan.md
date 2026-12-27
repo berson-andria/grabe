@@ -356,6 +356,11 @@ correct bundle path and version.
 - Dead or unqueryable requested roots are skipped and counted in `MonitorStats.roots_skipped`.
 - Descendants of tracked processes remain in scope after a parent exits; process creation
   times are carried in ETW events and retained in the tracking records.
+- Tracking keys are `(pid, creation_time)`. A start can inherit scope only from a tracked
+  parent with an earlier creation time; before insertion, older entries for the starting PID
+  are removed. Stops remove only the matching PID and creation time, preventing PID reuse from
+  inheriting a prior process tree. The launcher timing was observed about one second in one run
+  (attach 16:11:17.39, exit 16:11:18.38); this is a single-run observation.
 - `debug_all` forwards all process starts and invalidates L1's outside-bundle assumption and
   replay tuning.
 - `MonitorStats` exposes `events_seen`, `cmdline_unavailable`, `events_lost`, `path_unmapped`
@@ -651,9 +656,9 @@ note = ""
 ```
 - [x] A suppression changes only the `Decision` (to `Allow`) and records `suppressed_by`; the true score stays in the event log
 - [x] **Never** suppress an event with a `CRITICAL_HIT` tag or the `SANDBOX_EVASION` tag
-- [x] All three fields match exactly and the suppression must not be expired; expired entries are ignored on load
+- [x] All three fields match exactly and the suppression must not be expired; expired entries are ignored on load. At match time, empty/unknown or unavailable command-line/parent fields and truncated matched fields prevent a match. Loading rejects empty executable paths or parent executables, hashes of empty command lines, malformed hashes, or invalid lifetimes.
 - [x] Writes are atomic (write a temp file, then rename) because the CLI and the daemon share the file
-- [x] Policy refuses truncated match fields; `grabe allow` refuses `CRITICAL_HIT`, `SANDBOX_EVASION`, empty/unavailable command lines, empty/unknown parent executables and truncated fields
+- [x] `grabe allow` additionally refuses `CRITICAL_HIT`, `SANDBOX_EVASION`, empty or unavailable command lines, empty or unknown parent executables, and truncated match fields before creating a suppression.
 - **Done when:** tests cover exact match, one-field mismatch, expiry, and the two never-suppress cases.
 
 **Crates:** `toml`, `serde`, `regex`, `notify`, `sha2`, `hex`, `chrono`, `tokio`
@@ -762,6 +767,10 @@ Principle: **fail-open for enforcement, fail-loud for visibility** (`grabe-plan.
 `grabe-replay`. The crate is currently a placeholder; no `grabe-replay` recorder, replay CLI
 or evaluation reports are implemented. The daemon's `--mock-events <JSONL>` input reads
 `RawEvent` records but does not record live events.
+
+**Recorder status:** planned. Intended design: record JSONL plus a sidecar metadata file,
+replay with `filesystem_signals=false`, and refuse debug recordings. None of these recorder
+behaviors are implemented yet.
 
 **Milestone 1 — Recorder:**
 - [ ] `grabe-replay record --out session.jsonl`: subscribe to `RawEvent`s from the daemon and write them as JSONL (opt-in, local only, `0600`)
