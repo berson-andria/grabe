@@ -133,6 +133,24 @@ impl Suppression {
                 self.id
             )));
         }
+        if self.exe_path.is_empty() {
+            return Err(SuppressionError::new(format!(
+                "suppression '{}': exe_path must not be empty",
+                self.id
+            )));
+        }
+        if self.parent_exe.is_empty() {
+            return Err(SuppressionError::new(format!(
+                "suppression '{}': parent_exe must not be empty or unknown",
+                self.id
+            )));
+        }
+        if self.cmdline_sha256 == cmdline_sha256("") {
+            return Err(SuppressionError::new(format!(
+                "suppression '{}': empty command lines cannot be suppressed",
+                self.id
+            )));
+        }
 
         let lifetime = self.expires.signed_duration_since(self.created);
         if lifetime <= TimeDelta::zero() {
@@ -172,6 +190,21 @@ fn has_truncated_match_field(event: &ClassifiedEvent) -> bool {
         || raw.cmdline.len() >= CMDLINE_CAP
         || raw.exe_path.len() >= EXE_PATH_CAP
         || raw.parent_exe.len() >= EXE_PATH_CAP
+}
+
+fn has_unavailable_match_field(event: &ClassifiedEvent) -> bool {
+    event.event.cmdline.is_empty()
+        || event.event.parent_exe.is_empty()
+        || event
+            .event
+            .flags()
+            .contains(RawEventFlags::CMDLINE_UNAVAILABLE)
+        || event
+            .tags
+            .contains(grabe_events::ThreatTags::CMDLINE_UNAVAILABLE)
+        || event
+            .tags
+            .contains(grabe_events::ThreatTags::PARENT_UNKNOWN)
 }
 
 /// Summary of one suppression-file load.
@@ -285,7 +318,10 @@ impl SuppressionSet {
     /// suppression but is not part of the match key. No match is returned when
     /// any matched field may have been truncated; see the module documentation.
     pub fn find_for_event_at(&self, event: &ClassifiedEvent, now: DateTime<Utc>) -> Option<&str> {
-        if self.suppressions.is_empty() || has_truncated_match_field(event) {
+        if self.suppressions.is_empty()
+            || has_unavailable_match_field(event)
+            || has_truncated_match_field(event)
+        {
             return None;
         }
         let hash = cmdline_sha256(event.event.cmdline.as_str());
@@ -716,6 +752,19 @@ mod tests {
     }
 
     #[test]
+    fn rejects_hand_written_empty_command_line_hash_at_load_time() {
+        let now = Utc::now();
+        let created = now - TimeDelta::try_days(1).unwrap();
+        let expires = created + TimeDelta::try_days(30).unwrap();
+        let document = suppression_toml("EMPTY", created, expires).replace(
+            &cmdline_sha256("/opt/example/helper --run"),
+            &cmdline_sha256(""),
+        );
+        let error = SuppressionSet::parse_at(&document, now).unwrap_err();
+        assert!(error.to_string().contains("empty command lines"), "{error}");
+    }
+
+    #[test]
     fn expired_entry_is_pruned_on_load() {
         let now = Utc::now();
         let created = now - TimeDelta::try_days(5).unwrap();
@@ -859,19 +908,16 @@ mod tests {
 
         let now = Utc::now();
         let created = now - TimeDelta::try_days(1).unwrap();
-        fs::write(
-            &path,
-            suppression_toml(
-                "U002",
-                created,
-                created + TimeDelta::try_days(MAX_SUPPRESSION_DAYS + 1).unwrap(),
-            ),
-        )
-        .unwrap();
+        let invalid = suppression_toml("U002", created, created + TimeDelta::try_days(30).unwrap())
+            .replace(
+                &cmdline_sha256("/opt/example/helper --run"),
+                &cmdline_sha256(""),
+            );
+        fs::write(&path, invalid).unwrap();
 
         match wait_for_event(&mut events) {
             SuppressionReloadEvent::Rejected(rejection) => {
-                assert!(rejection.error.contains("90"));
+                assert!(rejection.error.contains("empty command lines"));
             }
             SuppressionReloadEvent::Loaded(report) => {
                 panic!("invalid reload unexpectedly loaded {report:?}")

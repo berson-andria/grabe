@@ -533,6 +533,39 @@ mod tests {
     }
 
     #[test]
+    fn unavailable_or_unknown_match_fields_never_suppress() {
+        let base = suppression_event();
+        let suppression = Suppression::for_event("U001", &base, Utc::now()).unwrap();
+        let set = Arc::new(SuppressionSet::from_entries(vec![suppression]));
+        let mut unavailable_cmdline = base.clone();
+        unavailable_cmdline.event.flags |= grabe_events::RawEventFlags::CMDLINE_UNAVAILABLE.bits();
+        let mut tagged_cmdline = base.clone();
+        tagged_cmdline.tags |= ThreatTags::CMDLINE_UNAVAILABLE;
+        let mut empty_cmdline = base.clone();
+        empty_cmdline.event.set_cmdline("");
+        let mut empty_parent = base.clone();
+        empty_parent.event.set_parent_exe("");
+        let mut unknown_parent = base.clone();
+        unknown_parent.tags |= ThreatTags::PARENT_UNKNOWN;
+
+        for (name, candidate) in [
+            ("unavailable cmdline flag", unavailable_cmdline),
+            ("unavailable cmdline tag", tagged_cmdline),
+            ("empty cmdline", empty_cmdline),
+            ("empty parent", empty_parent),
+            ("unknown parent tag", unknown_parent),
+        ] {
+            let score = candidate.score;
+            let info = policy(enable_all())
+                .with_suppressions(Arc::clone(&set))
+                .decide(&candidate, None);
+            assert_ne!(info.decision, Decision::Allow, "{name}");
+            assert_eq!(info.suppressed_by, None, "{name}");
+            assert_eq!(candidate.score, score, "{name}");
+        }
+    }
+
+    #[test]
     fn exact_suppression_changes_only_the_decision() {
         let event = suppression_event();
         let score = event.score;

@@ -2,13 +2,12 @@ use std::collections::HashMap;
 
 #[derive(Default)]
 pub(crate) struct ProcessScope {
-    tracked: HashMap<u32, TrackedProcess>,
+    tracked: HashMap<(u32, u64), TrackedProcess>,
     debug_all: bool,
     bundle_dirs: Vec<String>,
 }
 
 struct TrackedProcess {
-    creation_time: u64,
     image_path: String,
 }
 
@@ -23,9 +22,8 @@ impl ProcessScope {
 
     pub(crate) fn add_root(&mut self, pid: u32, creation_time: u64) {
         self.tracked.insert(
-            pid,
+            (pid, creation_time),
             TrackedProcess {
-                creation_time,
                 image_path: String::new(),
             },
         );
@@ -47,21 +45,27 @@ impl ProcessScope {
         creation_time: u64,
         image_path: &str,
     ) -> (bool, Option<String>) {
-        let parent_exe = self
+        let parent = self
             .tracked
-            .get(&parent_pid)
-            .and_then(|parent| (!parent.image_path.is_empty()).then(|| parent.image_path.clone()));
-        self.tracked.remove(&pid);
+            .iter()
+            .filter(|((tracked_pid, parent_start), _)| {
+                *tracked_pid == parent_pid && *parent_start < creation_time
+            })
+            .max_by_key(|((_, parent_start), _)| *parent_start)
+            .map(|(_, parent)| parent.image_path.clone());
+        let has_tracked_parent = parent.is_some();
+        let parent_exe = parent.filter(|path| !path.is_empty());
+        self.tracked
+            .retain(|(tracked_pid, _), _| *tracked_pid != pid);
         let auto_root = self
             .bundle_dirs
             .iter()
             .any(|dir| normalize_path(image_path).is_some_and(|image| path_is_within(&image, dir)));
-        let in_scope = self.debug_all || self.tracked.contains_key(&parent_pid) || auto_root;
+        let in_scope = self.debug_all || has_tracked_parent || auto_root;
         if in_scope {
             self.tracked.insert(
-                pid,
+                (pid, creation_time),
                 TrackedProcess {
-                    creation_time,
                     image_path: image_path.to_owned(),
                 },
             );
@@ -70,14 +74,7 @@ impl ProcessScope {
     }
 
     pub(crate) fn process_stop(&mut self, pid: u32, creation_time: u64) {
-        // Keep exited processes in the ancestry set: ETW can report a child's
-        // start after the parent's stop event. PID reuse is rejected on start.
-        let _matching_generation = self
-            .tracked
-            .get(&pid)
-            .is_some_and(|process| process.creation_time == creation_time);
-        // Preserve the ancestry entry after exit so late child-start events
-        // remain in scope. The timestamp check rejects stale stop events.
+        self.tracked.remove(&(pid, creation_time));
     }
 }
 
@@ -137,26 +134,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tracks_descendants_and_keeps_orphans_after_parent_exit() {
+    fn tracks_descendants_and_keeps_existing_orphans_after_parent_exit() {
         let mut scope = ProcessScope::new(false);
         scope.add_root(10, 100);
 
         assert!(scope.process_start(11, 10, 110, "parent.exe").0);
-        scope.process_stop(10, 100);
         assert!(scope.process_start(12, 11, 120, "child.exe").0);
-        assert!(scope.process_start(13, 10, 130, "late-child.exe").0);
+        scope.process_stop(10, 100);
+        assert!(scope.process_start(13, 12, 130, "grandchild.exe").0);
+        assert!(!scope.process_start(14, 10, 140, "late-child.exe").0);
     }
 
     #[test]
-    fn process_stop_does_not_remove_a_reused_pid() {
+    fn stopped_pid_reuser_and_its_child_are_not_tracked() {
         let mut scope = ProcessScope::new(false);
         scope.add_root(10, 100);
         assert!(scope.process_start(11, 10, 110, "old.exe").0);
-        assert!(scope.process_start(11, 10, 210, "new.exe").0);
-
         scope.process_stop(11, 110);
+        assert!(!scope.process_start(11, 99, 210, "reused.exe").0);
+        assert!(!scope.process_start(12, 11, 220, "unrelated-child.exe").0);
+    }
 
-        assert!(scope.process_start(12, 11, 120, "child.exe").0);
+    #[test]
+    fn parent_must_have_started_before_the_child() {
+        let mut scope = ProcessScope::new(false);
+        scope.add_root(10, 200);
+        assert!(!scope.process_start(11, 10, 150, "out-of-order-child.exe").0);
     }
 
     #[test]
@@ -164,6 +167,7 @@ mod tests {
         let mut scope = ProcessScope::new(false);
         scope.add_root(10, 100);
         assert!(scope.process_start(11, 10, 110, "child.exe").0);
+        scope.process_stop(11, 110);
 
         assert!(!scope.process_start(11, 99, 210, "reused.exe").0);
         assert!(!scope.process_start(12, 11, 220, "orphan.exe").0);
