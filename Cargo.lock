@@ -2087,7 +2087,9 @@ dependencies = [
 name = "grabe-ui"
 version = "0.1.0"
 dependencies = [
+ "grabe-analyzer",
  "grabe-events",
+ "grabe-logger",
  "serde",
  "serde_json",
  "tauri",

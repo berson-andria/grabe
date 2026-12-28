@@ -2,19 +2,19 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod alert;
+mod commands;
 
-use alert::{demo_alerts, resolve_log_dir, status_from, status_text, Alert, LogTailer, Status};
+use alert::{Alert, LogTailer, Status, demo_alerts, resolve_log_dir, status_from, status_text};
 use serde::Serialize;
 use std::path::PathBuf;
-use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tauri::{
+    AppHandle, Emitter, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent,
     image::Image,
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Emitter, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent,
 };
 use tauri_plugin_notification::NotificationExt;
 
@@ -35,6 +35,7 @@ struct Shared {
     inner: Mutex<Inner>,
     next_key: AtomicU64,
     demo: bool,
+    data_dir: PathBuf,
 }
 
 impl Shared {
@@ -104,7 +105,10 @@ fn notify(app: &AppHandle, severe: &[Alert]) {
                 one.cmdline.chars().take(160).collect::<String>()
             ),
         ),
-        many => ("grabe: threat alerts".to_string(), format!("{} new alerts", many.len())),
+        many => (
+            "grabe: threat alerts".to_string(),
+            format!("{} new alerts", many.len()),
+        ),
     };
     let _ = app.notification().builder().title(title).body(body).show();
 }
@@ -167,59 +171,27 @@ fn allow_once(app: AppHandle, key: u64) {
 /// daemon hot-reloads it), then acknowledge.
 #[tauri::command]
 async fn always_allow(app: AppHandle, key: u64) -> Result<(), String> {
-    let (event_id, demo) = {
+    let (event_id, demo, data_dir) = {
         let shared = app.state::<Shared>();
         let inner = shared.lock();
         let id = inner.alerts.iter().find(|a| a.key == key).map(|a| a.id);
-        (id, shared.demo)
+        (id, shared.demo, shared.data_dir.clone())
     };
     let event_id = event_id.ok_or_else(|| "alert no longer available".to_string())?;
     if !demo {
-        tauri::async_runtime::spawn_blocking(move || run_cli_allow(event_id))
-            .await
-            .map_err(|e| e.to_string())??;
+        tauri::async_runtime::spawn_blocking(move || {
+            let output = commands::run_cli("suppress".into(), event_id.to_string(), data_dir)?;
+            if output.exit_code == Some(0) {
+                Ok(())
+            } else {
+                Err(output.stdout)
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())??;
     }
     acknowledge(&app, key);
     Ok(())
-}
-
-/// INTEGRATION POINT (grabe-cli): the binary should be named `grabe`
-/// (`[[bin]] name = "grabe"`). Lookup order: $GRABE_CLI, sibling of this exe, PATH.
-fn resolve_cli() -> PathBuf {
-    if let Some(p) = std::env::var_os("GRABE_CLI") {
-        return p.into();
-    }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        for name in ["grabe", "grabe.exe"] {
-            let p = dir.join(name);
-            if p.is_file() {
-                return p;
-            }
-        }
-    }
-    PathBuf::from("grabe")
-}
-
-fn run_cli_allow(event_id: u64) -> Result<(), String> {
-    let cli = resolve_cli();
-    let mut cmd = Command::new(&cli);
-    // Arguments are passed directly (no shell); event_id is a plain integer.
-    cmd.arg("allow").arg(event_id.to_string());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    let out = cmd
-        .output()
-        .map_err(|e| format!("could not run {}: {e}", cli.display()))?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        Err(format!("grabe allow failed: {}", String::from_utf8_lossy(&out.stderr).trim()))
-    }
 }
 
 // ── setup ───────────────────────────────────────────────────────────────────
@@ -278,7 +250,10 @@ fn spawn_tail(app: AppHandle, dir: PathBuf) {
         loop {
             let (alerts, ok) = tailer.poll();
             if tailer.malformed != warned {
-                eprintln!("grabe-ui: {} unparseable audit-log line(s) skipped", tailer.malformed);
+                eprintln!(
+                    "grabe-ui: {} unparseable audit-log line(s) skipped",
+                    tailer.malformed
+                );
                 warned = tailer.malformed;
             }
             ingest(&app, alerts, Some(ok));
@@ -306,15 +281,28 @@ fn main() {
         .and_then(|i| args.get(i + 1))
         .map(PathBuf::from)
         .unwrap_or_else(resolve_log_dir);
+    let data_dir = log_dir.parent().unwrap_or(&log_dir).to_path_buf();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
         .manage(Shared {
-            inner: Mutex::new(Inner { alerts: Vec::new(), source_ok: true }),
+            inner: Mutex::new(Inner {
+                alerts: Vec::new(),
+                source_ok: true,
+            }),
             next_key: AtomicU64::new(1),
             demo,
+            data_dir,
         })
-        .invoke_handler(tauri::generate_handler![get_state, allow_once, always_allow])
+        .invoke_handler(tauri::generate_handler![
+            get_state,
+            allow_once,
+            always_allow,
+            commands::read_log,
+            commands::read_threat_descriptions,
+            commands::run_cli,
+            commands::load_demo
+        ])
         .setup(move |app| {
             let handle = app.handle().clone();
             build_window(&handle)?;

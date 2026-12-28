@@ -14,6 +14,8 @@ tauri-build = { version = "2" }
 
 [dependencies]
 grabe-events = { workspace = true }
+grabe-logger = { workspace = true }
+grabe-analyzer = { workspace = true }
 serde        = { workspace = true }
 serde_json   = { workspace = true }
 tauri        = { workspace = true, features = ["tray-icon", "image-png"] }

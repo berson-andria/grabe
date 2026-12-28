@@ -7,14 +7,51 @@ cargo run -p grabe-ui -- --demo                 # fake alerts, no daemon needed
 cargo run -p grabe-ui -- --log-dir <dir>        # tail real audit logs
 ```
 
-Tray: green = no open alerts, yellow = events under review (Detonate) or log
-unreadable, red = open Alert/Block. Alert/Block also pop a notification + window.
+The window shows the JSONL audit stream, inferred log age, event loss counters,
+containment outcomes, and CLI-backed verification and suppression actions. The
+default data directory is `C:\ProgramData\grabe`; the header field selects the
+directory used for log reads and CLI actions. Select a recorded data directory
+to replay it without the daemon.
 
-## Data flow today
+## Windows requirement
+
+Windows builds and runs require the Microsoft Edge WebView2 Runtime. Windows 10
+and 11 commonly include it; install the [Evergreen WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) if it is
+missing. Rust compilation can succeed without a usable runtime, but the app
+cannot create its webview until WebView2 is installed.
+
+## Data flow
 
 ```
 grabe-daemon -> grabe-logger (JSONL files) --tail--> grabe-ui --spawn--> `grabe allow <id>`
 ```
+
+The frontend requests incremental pages of audit records (`read_log`), rule
+descriptions (`read_threat_descriptions`), and fixed CLI actions (`run_cli`:
+`verify`, `suppress`, `list-suppressions`, or `remove-suppression`). `load_demo`
+reads a recorded demo directory using the same audit JSONL parser. Audit reads
+do not load an audit key or verify the HMAC chain; use Verify for the CLI's
+cryptographic check. CLI calls use argument arrays and numeric IDs only.
+
+## Manual UI checklist
+
+1. Start `cargo run -p grabe-ui -- --log-dir <data-dir>`. Confirm the header has
+   the selected directory and shows `—`/zero values when the log has no records.
+2. With records present, check that the age says “inferred from log”, counters
+   reflect EventLoss, HookHeartbeatLost and DaemonRestarted records, and Verify
+   displays the CLI result including a first bad sequence on failure.
+3. Confirm alert cards appear newest first with severity color, score, executable
+   and parent file names, rule descriptions, tags, and the containment badge.
+   Hover UNRESOLVED and confirm the uncertainty explanation appears.
+4. Select an alert. Check all event fields and the nearby ±60-second process
+   tree. Confirm the command line is hidden until Show command line is clicked.
+5. Check containment mode, outcome, latency, reason, median and maximum. Try a
+   valid and a refused suppression and confirm CLI messages remain visible;
+   remove a suppression and refresh the list.
+6. Load a recorded directory with `logs/*.jsonl`; confirm playback proceeds at
+   1×, 5× and 20× and Pause/Resume works without the daemon.
+7. Confirm the footer reads “Windows only, observe-and-contain, v0.1” and notes
+   that short-lived processes lose their command line.
 
 ## Integration points (update as crates land)
 
