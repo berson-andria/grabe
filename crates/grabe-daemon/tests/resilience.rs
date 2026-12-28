@@ -70,6 +70,7 @@ impl Fixture {
             debug_all: false,
             bundle_dir: None,
             record_events: None,
+            contain_mode: None,
         })
         .unwrap()
     }

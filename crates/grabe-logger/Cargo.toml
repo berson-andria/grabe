@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 grabe-events = { workspace = true }
+grabe-contain = { workspace = true }
 hmac       = { workspace = true }
 sha2       = { workspace = true }
 hex        = { workspace = true }

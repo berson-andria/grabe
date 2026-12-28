@@ -13,6 +13,7 @@ grabe-correlator = { workspace = true }
 grabe-sandbox    = { workspace = true }
 grabe-policy     = { workspace = true }
 grabe-logger     = { workspace = true }
+grabe-contain    = { workspace = true }
 tokio              = { workspace = true }
 tracing            = { workspace = true }
 tracing-subscriber = { workspace = true }

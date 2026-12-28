@@ -242,6 +242,16 @@ pub enum LogRecord {
         error: String,
         files: Vec<ThreatListFile>,
     },
+    /// Result of a requested process containment action.
+    ContainmentAction {
+        #[serde(with = "rfc3339_millis")]
+        timestamp: DateTime<Utc>,
+        event_id: u64,
+        pid: u32,
+        mode: grabe_contain::Mode,
+        outcome: grabe_contain::Outcome,
+        latency_ms: u64,
+    },
 }
 
 impl LogRecord {
@@ -261,6 +271,7 @@ impl LogRecord {
             | Self::NlpUnavailable { timestamp }
             | Self::ThreatListLoaded { timestamp, .. }
             | Self::ThreatListRejected { timestamp, .. } => *timestamp,
+            Self::ContainmentAction { timestamp, .. } => *timestamp,
         }
     }
 }
@@ -1521,6 +1532,31 @@ mod tests {
         assert_eq!(report.first_seq, Some(1));
         assert_eq!(report.last_seq, Some(4));
         assert!(bytes.ends_with(b"\n"));
+    }
+
+    #[test]
+    fn containment_action_verifies_in_existing_chain() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("containment.jsonl");
+        let key = test_key();
+        let bytes = write_log(
+            &path,
+            &key,
+            vec![
+                event_record(1, 1_700_000_000, 0.1, Decision::Allow),
+                LogRecord::ContainmentAction {
+                    timestamp: timestamp(1_700_000_001),
+                    event_id: 1,
+                    pid: 42,
+                    mode: grabe_contain::Mode::Terminate,
+                    outcome: grabe_contain::Outcome::Contained,
+                    latency_ms: 17,
+                },
+            ],
+        );
+        let report = verify(bytes.as_slice(), &key);
+        assert!(report.ok, "{report:?}");
+        assert_eq!(report.lines, 2);
     }
 
     #[test]

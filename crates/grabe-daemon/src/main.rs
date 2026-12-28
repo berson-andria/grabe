@@ -45,6 +45,8 @@ enum Command {
         /// Tee replayable RawEvent JSONL to a new, exclusive file.
         #[arg(long, value_name = "FILE")]
         record_events: Option<PathBuf>,
+        #[arg(long, value_parser = ["off", "dry-run", "suspend", "terminate"], default_value = "off")]
+        contain: String,
     },
 }
 
@@ -69,7 +71,14 @@ fn main() -> Result<()> {
             debug_forward_all,
             bundle_dir,
             record_events,
+            contain,
         } => {
+            let contain_mode = match contain.as_str() {
+                "dry-run" => Some(grabe_contain::Mode::DryRun),
+                "suspend" => Some(grabe_contain::Mode::Suspend),
+                "terminate" => Some(grabe_contain::Mode::Terminate),
+                _ => None,
+            };
             let options = RunOptions {
                 config,
                 threats,
@@ -77,6 +86,7 @@ fn main() -> Result<()> {
                 debug_all: debug_forward_all,
                 bundle_dir: bundle_dir.clone(),
                 record_events: record_events.clone(),
+                contain_mode,
             };
             if debug_forward_all {
                 tracing::warn!(
@@ -147,6 +157,8 @@ mod tests {
             "--debug-forward-all",
             "--bundle-dir",
             "C:/Tor Browser",
+            "--contain",
+            "suspend",
         ])
         .unwrap();
         let Command::Run {
@@ -154,6 +166,7 @@ mod tests {
             debug_forward_all,
             bundle_dir,
             record_events,
+            contain,
             ..
         } = cli.command
         else {
@@ -163,6 +176,7 @@ mod tests {
         assert!(debug_forward_all);
         assert_eq!(bundle_dir, Some(PathBuf::from("C:/Tor Browser")));
         assert_eq!(record_events, None);
+        assert_eq!(contain, "suspend");
     }
 }
 

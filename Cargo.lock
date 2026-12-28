@@ -1892,6 +1892,7 @@ dependencies = [
  "crossterm",
  "grabe-analyzer",
  "grabe-config",
+ "grabe-contain",
  "grabe-events",
  "grabe-logger",
  "grabe-policy",
@@ -1909,6 +1910,14 @@ dependencies = [
  "serde",
  "thiserror 2.0.21",
  "toml 0.9.12+spec-1.1.0",
+]
+
+[[package]]
+name = "grabe-contain"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1932,6 +1941,7 @@ dependencies = [
  "clap",
  "grabe-analyzer",
  "grabe-config",
+ "grabe-contain",
  "grabe-correlator",
  "grabe-events",
  "grabe-interceptor-linux",
@@ -1995,6 +2005,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "getrandom 0.3.4",
+ "grabe-contain",
  "grabe-events",
  "hex",
  "hmac",

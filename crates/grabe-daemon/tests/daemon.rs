@@ -63,6 +63,7 @@ impl Fixture {
             debug_all: false,
             bundle_dir: None,
             record_events: None,
+            contain_mode: None,
         }
     }
 }
@@ -149,6 +150,7 @@ fn startup_with_missing_threats_dir_fails_clearly() {
         debug_all: false,
         bundle_dir: None,
         record_events: None,
+        contain_mode: None,
     })
     .err()
     .expect("startup must fail when the threat directory is missing");

@@ -21,6 +21,7 @@ members = [
     "crates/grabe-logger",
     "crates/grabe-daemon",
     "crates/grabe-cli",
+    "crates/grabe-contain",
     "crates/grabe-interceptor-linux",
     "crates/grabe-interceptor-win",
     "crates/grabe-ui", "crates/grabe-config", "crates/grabe-replay",
@@ -113,3 +114,4 @@ grabe-correlator        = { path = "crates/grabe-correlator" }
 grabe-sandbox           = { path = "crates/grabe-sandbox" }
 grabe-interceptor-linux = { path = "crates/grabe-interceptor-linux" }
 grabe-interceptor-win   = { path = "crates/grabe-interceptor-win" }
+grabe-contain           = { path = "crates/grabe-contain" }

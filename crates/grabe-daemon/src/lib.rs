@@ -12,6 +12,7 @@ use grabe_analyzer::{
     threats::{FileDigest, LoadReport, ReloadEvent, ThreatError, ThreatSet, ThreatWatcher},
 };
 use grabe_config::{Config, ConfigError};
+use grabe_contain::Containment;
 use grabe_events::RawEvent;
 use grabe_events::{AlertLevel, Decision, EventKind};
 use grabe_logger::{
@@ -25,7 +26,7 @@ use grabe_policy::{
 use grabe_watcher::WatcherEvent;
 use sha2::Digest;
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     fs,
     future::Future,
     io::{self, BufWriter, Write},
@@ -165,6 +166,56 @@ pub struct RunOptions {
     pub debug_all: bool,
     pub bundle_dir: Option<PathBuf>,
     pub record_events: Option<PathBuf>,
+    pub contain_mode: Option<grabe_contain::Mode>,
+}
+
+const DESCENDANT_CAP: usize = 4096;
+const DESCENDANT_WINDOW_NS: u64 = 60_000_000_000;
+#[derive(Default)]
+struct BoundedDescendants {
+    rows: HashMap<u32, (u32, u64)>,
+    order: VecDeque<u32>,
+}
+impl BoundedDescendants {
+    fn observe(&mut self, pid: u32, ppid: u32, timestamp_ns: u64) {
+        self.rows
+            .retain(|_, (_, ts)| timestamp_ns.saturating_sub(*ts) <= DESCENDANT_WINDOW_NS);
+        self.order.retain(|old_pid| self.rows.contains_key(old_pid));
+        self.rows.remove(&pid);
+        self.order.retain(|existing| *existing != pid);
+        self.order.push_back(pid);
+        self.rows.insert(pid, (ppid, timestamp_ns));
+        while self.rows.len() > DESCENDANT_CAP {
+            if let Some(old) = self.order.pop_front() {
+                self.rows.remove(&old);
+            } else {
+                break;
+            }
+        }
+    }
+    fn descendants(&self, root: u32) -> Vec<grabe_contain::Target> {
+        let mut found = vec![root];
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < found.len() {
+            let parent = found[i];
+            i += 1;
+            for (&pid, &(ppid, ts)) in &self.rows {
+                if ppid == parent && !found.contains(&pid) {
+                    found.push(pid);
+                    out.push(grabe_contain::Target {
+                        pid,
+                        expected_start_unix_ns: ts,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    fn start_time(&self, pid: u32) -> Option<u64> {
+        self.rows.get(&pid).map(|(_, timestamp)| *timestamp)
+    }
 }
 
 /// Errors raised during startup and while handling an event.
@@ -254,6 +305,8 @@ pub struct Daemon {
     recorder: Option<EventRecorder>,
     recording_meta: Option<RecordingMeta>,
     recording_meta_path: Option<PathBuf>,
+    contain_mode: Option<grabe_contain::Mode>,
+    containment: Arc<grabe_contain::NativeContainment>,
 }
 
 #[derive(serde::Serialize)]
@@ -505,7 +558,11 @@ pub fn start(options: &RunOptions) -> Result<Daemon, DaemonError> {
             bundle_dir: Some(bundle_dir.clone()),
         });
     }
-    let policy = Policy::new(Arc::clone(&config), PolicyOptions::default())
+    let policy_options = PolicyOptions {
+        block_mode: options.contain_mode.is_some(),
+        ..PolicyOptions::default()
+    };
+    let policy = Policy::new(Arc::clone(&config), policy_options)
         .with_suppressions(suppression_watcher.current());
 
     let threat_updates = threat_watcher.subscribe();
@@ -557,6 +614,9 @@ pub fn start(options: &RunOptions) -> Result<Daemon, DaemonError> {
         None
     };
 
+    let containment = Arc::new(grabe_contain::NativeContainment::new(
+        grabe_contain::GuardRails::for_current_process(options.bundle_dir.iter().cloned()),
+    ));
     Ok(Daemon {
         analyzer,
         logger,
@@ -581,6 +641,8 @@ pub fn start(options: &RunOptions) -> Result<Daemon, DaemonError> {
         recorder,
         recording_meta,
         recording_meta_path: options.record_events.as_deref().map(meta_path),
+        contain_mode: options.contain_mode,
+        containment,
     })
 }
 
@@ -668,6 +730,8 @@ async fn run_loop_inner<S: EventSource, F: Future<Output = ()> + Send>(
         mut recorder,
         mut recording_meta,
         recording_meta_path,
+        contain_mode,
+        containment,
         ..
     } = daemon;
 
@@ -698,6 +762,10 @@ async fn run_loop_inner<S: EventSource, F: Future<Output = ()> + Send>(
     let mut log_outage = false;
     let mut drop_alerted = false;
     let mut loss_window = VecDeque::<(Instant, u64)>::new();
+    let mut process_children = BoundedDescendants::default();
+    let (containment_tx, mut containment_rx) = mpsc::unbounded_channel::<LogRecord>();
+    let mut containment_counts = [0u64; 5];
+    let mut containment_latencies = Vec::<u64>::new();
     let heartbeat_tick = tokio::time::interval(Duration::from_millis(100));
     tokio::pin!(heartbeat_tick);
     tokio::pin!(shutdown);
@@ -716,12 +784,28 @@ async fn run_loop_inner<S: EventSource, F: Future<Output = ()> + Send>(
     loop {
         tokio::select! {
             biased;
+            Some(record) = containment_rx.recv() => {
+                if let LogRecord::ContainmentAction { outcome, latency_ms, .. } = &record {
+                    match outcome {
+                        grabe_contain::Outcome::Contained => containment_counts[0] += 1,
+                        grabe_contain::Outcome::DryRun => containment_counts[1] += 1,
+                        grabe_contain::Outcome::Refused(_) => containment_counts[2] += 1,
+                        grabe_contain::Outcome::IdentityMismatch => containment_counts[3] += 1,
+                        grabe_contain::Outcome::AlreadyExited => containment_counts[4] += 1,
+                        _ => {}
+                    }
+                    containment_latencies.push(*latency_ms);
+                    if containment_latencies.len() > 100_000 { containment_latencies.remove(0); }
+                }
+                append_resilient(sink.as_mut(), &mut pending, record, &mut recovery, &mut log_outage).await;
+            }
             _ = &mut shutdown, if shutdown_enabled && !shutdown_requested => {
                 shutdown_requested = true;
                 source.stop()?;
             },
             event = watcher_events.recv(), if watcher_open && !shutdown_requested => match event {
                 Some(WatcherEvent::ProcessAttached(attached)) => {
+                    containment.add_bundle_dir(attached.bundle_dir.clone());
                     if let Some(meta) = &mut recording_meta {
                         meta.watcher_bundle_dir = Some(attached.bundle_dir.clone());
                         meta.tor_browser_version = attached.version.clone();
@@ -853,6 +937,11 @@ async fn run_loop_inner<S: EventSource, F: Future<Output = ()> + Send>(
                             heartbeat_outage = false;
                         }
                         _ => {
+                            if raw.event_kind == EventKind::ProcessSpawn {
+                                process_children.observe(raw.pid, raw.ppid, raw.timestamp_ns);
+                            }
+                            let raw_pid = raw.pid;
+                            let raw_timestamp = raw.timestamp_ns;
                             let id = next_event_id;
                             next_event_id = next_event_id.saturating_add(1);
                             let classified = analyzer.classify(id, raw).await?;
@@ -870,6 +959,24 @@ async fn run_loop_inner<S: EventSource, F: Future<Output = ()> + Send>(
                                 },
                                 suppressed_by: info.suppressed_by,
                             };
+                            if body.decision == Decision::Block && let Some(mode) = contain_mode {
+                                let targets = process_children.descendants(raw_pid);
+                                let backend = Arc::clone(&containment);
+                                let target = grabe_contain::Target { pid: raw_pid, expected_start_unix_ns: process_children.start_time(raw_pid).unwrap_or(raw_timestamp) };
+                                let tx = containment_tx.clone();
+                                let event_id = body.event.id;
+                                let event_seconds = raw_timestamp / 1_000_000_000;
+                                let event_nanos = (raw_timestamp % 1_000_000_000) as u32;
+                                tokio::task::spawn_blocking(move || {
+                                    for target in std::iter::once(target).chain(targets) {
+                                        let outcome = backend.contain(target, mode);
+                                        let now = Utc::now();
+                                        let event_time = chrono::DateTime::from_timestamp(event_seconds as i64, event_nanos).unwrap_or(now);
+                                        let latency_ms = u64::try_from((now - event_time).num_milliseconds().max(0)).unwrap_or(u64::MAX);
+                                        let _ = tx.send(LogRecord::ContainmentAction { timestamp: now, event_id, pid: target.pid, mode, outcome, latency_ms });
+                                    }
+                                });
+                            }
                             if matches!(body.decision, Decision::Alert(AlertLevel::High)) {
                                 broadcast_alert(&alerts, DaemonAlert::Event(Box::new(body.clone())));
                             }
@@ -880,6 +987,13 @@ async fn run_loop_inner<S: EventSource, F: Future<Output = ()> + Send>(
                 None => break,
             },
             _ = stats_tick.tick(), if !shutdown_requested => {
+                if !containment_latencies.is_empty() {
+                    let mut sorted = containment_latencies.clone();
+                    sorted.sort_unstable();
+                    let median = sorted[sorted.len() / 2];
+                    let maximum = *sorted.last().unwrap_or(&0);
+                    tracing::info!(contained = containment_counts[0], dry_run = containment_counts[1], refused = containment_counts[2], identity_mismatch = containment_counts[3], already_exited = containment_counts[4], median_latency_ms = median, maximum_latency_ms = maximum, "containment summary");
+                }
                 if let Some(stats) = source.monitor_stats() {
                     tracing::info!(
                         events_seen = stats.events_seen,
@@ -908,6 +1022,47 @@ async fn run_loop_inner<S: EventSource, F: Future<Output = ()> + Send>(
         }
     }
 
+    drop(containment_tx);
+    while let Some(record) = containment_rx.recv().await {
+        if let LogRecord::ContainmentAction {
+            outcome,
+            latency_ms,
+            ..
+        } = &record
+        {
+            match outcome {
+                grabe_contain::Outcome::Contained => containment_counts[0] += 1,
+                grabe_contain::Outcome::DryRun => containment_counts[1] += 1,
+                grabe_contain::Outcome::Refused(_) => containment_counts[2] += 1,
+                grabe_contain::Outcome::IdentityMismatch => containment_counts[3] += 1,
+                grabe_contain::Outcome::AlreadyExited => containment_counts[4] += 1,
+                _ => {}
+            }
+            containment_latencies.push(*latency_ms);
+        }
+        append_resilient(
+            sink.as_mut(),
+            &mut pending,
+            record,
+            &mut recovery,
+            &mut log_outage,
+        )
+        .await;
+    }
+    let mut sorted = containment_latencies;
+    sorted.sort_unstable();
+    let median = sorted.get(sorted.len() / 2).copied().unwrap_or(0);
+    let maximum = sorted.last().copied().unwrap_or(0);
+    tracing::info!(
+        contained = containment_counts[0],
+        dry_run = containment_counts[1],
+        refused = containment_counts[2],
+        identity_mismatch = containment_counts[3],
+        already_exited = containment_counts[4],
+        median_latency_ms = median,
+        maximum_latency_ms = maximum,
+        "containment shutdown summary"
+    );
     if let Some(stats) = source.monitor_stats() {
         tracing::info!(
             events_seen = stats.events_seen,
@@ -1348,6 +1503,31 @@ fn monitor_start_error(
 #[cfg(windows)]
 pub use windows_monitor::{EtwMonitorFactory, MonitorEventSource, MonitorFactory, MonitorHandle};
 
+#[cfg(test)]
+mod containment_tests {
+    use super::*;
+
+    #[test]
+    fn descendant_tracking_is_bounded_and_finds_observed_children() {
+        let mut map = BoundedDescendants::default();
+        map.observe(1, 0, 1_000_000_000);
+        map.observe(2, 1, 1_100_000_000);
+        map.observe(3, 2, 1_200_000_000);
+        let descendants = map.descendants(1);
+        assert_eq!(descendants.len(), 2);
+        assert!(descendants.iter().any(|target| target.pid == 3));
+        for pid in 10..(10 + DESCENDANT_CAP as u32 + 20) {
+            map.observe(pid, 1, 1_300_000_000);
+        }
+        assert!(map.rows.len() <= DESCENDANT_CAP);
+    }
+
+    #[test]
+    fn containment_off_does_not_enable_block_policy() {
+        assert!(!PolicyOptions::default().block_mode);
+    }
+}
+
 #[cfg(all(windows, test))]
 mod windows_monitor_tests {
     use super::*;
@@ -1609,6 +1789,7 @@ mod recording_tests {
             debug_all: false,
             bundle_dir: None,
             record_events: None,
+            contain_mode: None,
         })
         .unwrap();
         let log_path = daemon.open_report().file.clone();

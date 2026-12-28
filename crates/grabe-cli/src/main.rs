@@ -292,6 +292,23 @@ fn format_line(line: &LogLine, redact: bool) -> String {
                 tags
             )
         }
+        LogRecord::ContainmentAction {
+            timestamp,
+            event_id,
+            pid,
+            mode,
+            outcome,
+            latency_ms,
+        } => format!(
+            "{} seq={} containment event={} pid={} mode={:?} outcome={:?} latency={}ms",
+            timestamp.to_rfc3339(),
+            line.seq,
+            event_id,
+            pid,
+            mode,
+            outcome,
+            latency_ms
+        ),
         other => format!(
             "{} seq={} record={:?}",
             other.timestamp().to_rfc3339(),
@@ -565,6 +582,26 @@ mod tests {
         assert!(rendered.contains("score=0.750"));
         assert!(!redact_text("host abcdef.onion").contains("abcdef.onion"));
         assert!(!redact_text("/home/alice/file").contains("alice"));
+    }
+
+    #[test]
+    fn tail_formats_containment_action_readably() {
+        let line = LogLine {
+            seq: 7,
+            record: LogRecord::ContainmentAction {
+                timestamp: Utc::now(),
+                event_id: 12,
+                pid: 99,
+                mode: grabe_contain::Mode::Suspend,
+                outcome: grabe_contain::Outcome::IdentityMismatch,
+                latency_ms: 31,
+            },
+            prev_hmac: String::new(),
+            hmac: String::new(),
+        };
+        let rendered = format_line(&line, false);
+        assert!(rendered.contains("containment event=12 pid=99"));
+        assert!(rendered.contains("IdentityMismatch latency=31ms"));
     }
 
     #[test]
