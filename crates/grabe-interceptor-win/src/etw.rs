@@ -150,7 +150,7 @@ pub enum MonitorError {
 
 /// A live ETW monitor. Errors are delivered independently of the event stream.
 pub struct EtwMonitor {
-    pub events: Receiver<RawEvent>,
+    pub events: Receiver<ObservedEvent>,
     pub errors: UnboundedReceiver<MonitorError>,
     session_handle: u64,
     shutdown: Arc<AtomicBool>,
@@ -159,6 +159,16 @@ pub struct EtwMonitor {
     stopped: bool,
     stats: Arc<MonitorStatsCounters>,
     scope: Arc<Mutex<ProcessScope>>,
+}
+
+/// Internal event plus monotonic ETW callback and channel handoff instants.
+/// Timing metadata is intentionally separate from `RawEvent` serialization.
+#[derive(Debug, Clone)]
+pub struct ObservedEvent {
+    pub event: RawEvent,
+    pub callback_at: Instant,
+    pub handed_off_at: Instant,
+    pub etw_delivery_ms: u64,
 }
 
 /// Counts accumulated by a live monitor.
@@ -320,7 +330,7 @@ struct CapturedStart {
 
 struct CallbackState {
     runtime: Handle,
-    event_sender: Sender<RawEvent>,
+    event_sender: Sender<ObservedEvent>,
     errors: UnboundedSender<MonitorError>,
     scope: Arc<Mutex<ProcessScope>>,
     stats: Arc<MonitorStatsCounters>,
@@ -706,7 +716,7 @@ fn supervise_session(
     trace_finished: Arc<AtomicBool>,
     fatal_reported: Arc<AtomicBool>,
     stats: Arc<MonitorStatsCounters>,
-    events: Sender<RawEvent>,
+    events: Sender<ObservedEvent>,
     errors: UnboundedSender<MonitorError>,
 ) {
     let mut last_reported_lost = 0u64;
@@ -765,13 +775,19 @@ fn supervise_session(
         // ETW query values are cumulative; publish their increase as an interval delta.
         if total_lost > last_reported_lost {
             let delta = total_lost - last_reported_lost;
-            match events.try_send(RawEvent::new(
-                0,
-                0,
-                0,
-                current_timestamp_ns(),
-                EventKind::EventLoss { count: delta },
-            )) {
+            let now = Instant::now();
+            match events.try_send(ObservedEvent {
+                event: RawEvent::new(
+                    0,
+                    0,
+                    0,
+                    current_timestamp_ns(),
+                    EventKind::EventLoss { count: delta },
+                ),
+                callback_at: now,
+                handed_off_at: now,
+                etw_delivery_ms: 0,
+            }) {
                 Ok(()) => {
                     last_reported_lost = total_lost;
                     stats.events_lost.fetch_add(delta, Ordering::Relaxed);
@@ -784,13 +800,13 @@ fn supervise_session(
                 }
             }
         }
-        match events.try_send(RawEvent::new(
-            0,
-            0,
-            0,
-            current_timestamp_ns(),
-            EventKind::HookHeartbeat,
-        )) {
+        let now = Instant::now();
+        match events.try_send(ObservedEvent {
+            event: RawEvent::new(0, 0, 0, current_timestamp_ns(), EventKind::HookHeartbeat),
+            callback_at: now,
+            handed_off_at: now,
+            etw_delivery_ms: 0,
+        }) {
             Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
             Err(mpsc::error::TrySendError::Closed(_)) => {
                 report_fatal(&errors, &fatal_reported, MonitorError::EventReceiverClosed);
@@ -802,6 +818,8 @@ fn supervise_session(
 }
 
 unsafe extern "system" fn process_event_callback(record: *mut EVENT_RECORD) {
+    let callback_at = Instant::now();
+    let callback_unix_ns = current_timestamp_ns();
     if record.is_null() {
         return;
     }
@@ -814,7 +832,7 @@ unsafe extern "system" fn process_event_callback(record: *mut EVENT_RECORD) {
     let event_id = record.EventHeader.EventDescriptor.Id;
     state.stats.record_event_id(event_id);
     match event_id {
-        PROCESS_START_EVENT_ID => process_start_event(record, state),
+        PROCESS_START_EVENT_ID => process_start_event(record, state, callback_at, callback_unix_ns),
         PROCESS_STOP_EVENT_ID => process_stop_event(record, state),
         _ => {}
     }
@@ -884,7 +902,12 @@ fn normalize_device_path(
     path.to_owned()
 }
 
-fn process_start_event(record: &EVENT_RECORD, state: &CallbackState) {
+fn process_start_event(
+    record: &EVENT_RECORD,
+    state: &CallbackState,
+    callback_at: Instant,
+    callback_unix_ns: u64,
+) {
     let captured = match read_process_start(record) {
         Ok(captured) => captured,
         Err(error) => {
@@ -979,8 +1002,15 @@ fn process_start_event(record: &EVENT_RECORD, state: &CallbackState) {
             session_id: u64::from(captured.session_id),
             timestamp_ns: captured.timestamp_ns,
         };
+        let event = normalize_process_start(&fields);
+        let etw_delivery_ms = callback_unix_ns.saturating_sub(captured.timestamp_ns) / 1_000_000;
         if event_sender
-            .send(normalize_process_start(&fields))
+            .send(ObservedEvent {
+                event,
+                callback_at,
+                handed_off_at: Instant::now(),
+                etw_delivery_ms,
+            })
             .await
             .is_err()
             && errors.send(MonitorError::EventReceiverClosed).is_err()

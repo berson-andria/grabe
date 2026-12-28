@@ -1432,6 +1432,11 @@ pub trait EventSource {
         false
     }
 
+    /// Timing metadata for the event most recently returned by `next`.
+    fn take_timing(&mut self) -> Option<EventTiming> {
+        None
+    }
+
     #[cfg(windows)]
     fn monitor_stats(&self) -> Option<grabe_interceptor_win::MonitorStats> {
         None
@@ -1441,6 +1446,65 @@ pub trait EventSource {
     /// to be drained by subsequent calls to [`EventSource::next`].
     fn stop(&mut self) -> Result<(), DaemonError> {
         Ok(())
+    }
+}
+
+/// Internal monotonic timing carried alongside ETW events, never serialized.
+#[derive(Debug, Clone, Copy)]
+pub struct EventTiming {
+    pub callback_at: std::time::Instant,
+    pub handed_off_at: std::time::Instant,
+    pub etw_delivery_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(test)]
+struct StageDurations {
+    etw_delivery_ms: u64,
+    pipeline_ms: u64,
+    action_ms: u64,
+}
+
+#[cfg(test)]
+fn stage_durations(
+    timing: EventTiming,
+    decision_at: std::time::Instant,
+    action_at: std::time::Instant,
+) -> StageDurations {
+    StageDurations {
+        etw_delivery_ms: timing.etw_delivery_ms,
+        pipeline_ms: u64::try_from(
+            decision_at
+                .saturating_duration_since(timing.callback_at)
+                .as_millis(),
+        )
+        .unwrap_or(u64::MAX),
+        action_ms: u64::try_from(action_at.saturating_duration_since(decision_at).as_millis())
+            .unwrap_or(u64::MAX),
+    }
+}
+
+#[cfg(test)]
+mod timing_tests {
+    use super::{EventTiming, stage_durations};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn stage_arithmetic_uses_fake_monotonic_instants() {
+        let origin = Instant::now();
+        let timing = EventTiming {
+            callback_at: origin + Duration::from_millis(12),
+            handed_off_at: origin + Duration::from_millis(17),
+            etw_delivery_ms: 12,
+        };
+        let measured = stage_durations(
+            timing,
+            origin + Duration::from_millis(42),
+            origin + Duration::from_millis(57),
+        );
+        assert_eq!(measured.etw_delivery_ms, 12);
+        assert_eq!(measured.pipeline_ms, 30);
+        assert_eq!(measured.action_ms, 15);
     }
 }
 
@@ -1456,7 +1520,8 @@ mod windows_monitor {
         Box<dyn for<'a> FnMut(&'a std::path::Path) -> Result<(), MonitorError> + Send>;
 
     pub struct MonitorHandle {
-        receiver: mpsc::Receiver<RawEvent>,
+        receiver: mpsc::Receiver<grabe_interceptor_win::ObservedEvent>,
+        last_timing: Option<super::EventTiming>,
         stop: Box<dyn FnMut() -> Result<(), MonitorError> + Send>,
         stats: Box<dyn Fn() -> grabe_interceptor_win::MonitorStats + Send>,
         add_root: MonitorControl<(u32, Option<std::path::PathBuf>)>,
@@ -1477,6 +1542,7 @@ mod windows_monitor {
             let bundle_monitor = std::sync::Arc::clone(&monitor);
             Self {
                 receiver,
+                last_timing: None,
                 stop: Box::new(move || stop_monitor.lock().unwrap().stop()),
                 stats: Box::new(move || stats.stats()),
                 add_root: Box::new(move |(pid, hint)| {
@@ -1496,15 +1562,34 @@ mod windows_monitor {
         }
 
         pub(super) fn from_receiver_with_control(
-            receiver: mpsc::Receiver<RawEvent>,
+            mut receiver: mpsc::Receiver<RawEvent>,
             stop: impl FnMut() -> Result<(), MonitorError> + Send + 'static,
             add_root: impl FnMut((u32, Option<std::path::PathBuf>)) -> Result<(), MonitorError>
             + Send
             + 'static,
             add_bundle_dir: impl FnMut(&std::path::Path) -> Result<(), MonitorError> + Send + 'static,
         ) -> Self {
+            let (sender, observed_receiver) = mpsc::channel(1024);
+            tokio::spawn(async move {
+                while let Some(event) = receiver.recv().await {
+                    let now = std::time::Instant::now();
+                    if sender
+                        .send(grabe_interceptor_win::ObservedEvent {
+                            event,
+                            callback_at: now,
+                            handed_off_at: now,
+                            etw_delivery_ms: 0,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
             Self {
-                receiver,
+                receiver: observed_receiver,
+                last_timing: None,
                 stop: Box::new(stop),
                 stats: Box::new(grabe_interceptor_win::MonitorStats::default),
                 add_root: Box::new(add_root),
@@ -1597,9 +1682,22 @@ mod windows_monitor {
     impl<F: MonitorFactory> EventSource for MonitorEventSource<F> {
         async fn next(&mut self) -> Option<RawEvent> {
             match self.monitor.as_mut() {
-                Some(monitor) => monitor.receiver.recv().await,
+                Some(monitor) => monitor.receiver.recv().await.map(|observed| {
+                    monitor.last_timing = Some(super::EventTiming {
+                        callback_at: observed.callback_at,
+                        handed_off_at: observed.handed_off_at,
+                        etw_delivery_ms: observed.etw_delivery_ms,
+                    });
+                    observed.event
+                }),
                 None => std::future::pending().await,
             }
+        }
+
+        fn take_timing(&mut self) -> Option<super::EventTiming> {
+            self.monitor
+                .as_mut()
+                .and_then(|monitor| monitor.last_timing.take())
         }
 
         fn startup(&mut self) -> Result<(), DaemonError> {
@@ -1878,8 +1976,8 @@ mod windows_monitor_tests {
         }
     }
 
-    #[test]
-    fn starts_at_normal_startup_and_attaches_add_controls_without_restart() {
+    #[tokio::test]
+    async fn starts_at_normal_startup_and_attaches_add_controls_without_restart() {
         let factory = MockFactory::default();
         let configs = Arc::clone(&factory.configs);
         let stops = Arc::clone(&factory.stops);
@@ -1941,8 +2039,8 @@ mod windows_monitor_tests {
         assert!(!error.contains("elevated terminal"));
     }
 
-    #[test]
-    fn debug_and_normal_modes_start_at_startup() {
+    #[tokio::test]
+    async fn debug_and_normal_modes_start_at_startup() {
         let debug_factory = MockFactory::default();
         let debug_configs = Arc::clone(&debug_factory.configs);
         let mut debug = MonitorEventSource::new(debug_factory, true);

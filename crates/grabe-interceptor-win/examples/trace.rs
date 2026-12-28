@@ -33,9 +33,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tokio::select! {
             event = monitor.events.recv() => {
                 let Some(event) = event else { break };
-                if matches!(event.event_kind, EventKind::ProcessSpawn) {
+                if matches!(event.event.event_kind, EventKind::ProcessSpawn) {
                     total += 1;
-                    if event.flags().contains(RawEventFlags::CMDLINE_UNAVAILABLE) {
+                    if event.event.flags().contains(RawEventFlags::CMDLINE_UNAVAILABLE) {
                         unavailable += 1;
                     }
                 }
