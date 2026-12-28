@@ -6,6 +6,9 @@ use grabe_daemon::PendingSource;
 use grabe_daemon::{EtwMonitorFactory, MonitorEventSource};
 use grabe_daemon::{MockSource, RunOptions, default_data_dir, init, start};
 use std::path::PathBuf;
+use std::thread;
+
+const DAEMON_STACK_SIZE: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Parser)]
 #[command(name = "grabe-daemon", version, about = "grabe monitoring daemon")]
@@ -101,7 +104,18 @@ fn main() -> Result<()> {
 }
 
 fn run(options: RunOptions, mock_events: Option<PathBuf>) -> Result<()> {
+    thread::Builder::new()
+        .name("grabe-daemon".to_owned())
+        .stack_size(DAEMON_STACK_SIZE)
+        .spawn(move || run_on_daemon_thread(options, mock_events))
+        .context("failed to start daemon thread")?
+        .join()
+        .map_err(|_| anyhow::anyhow!("daemon thread panicked"))?
+}
+
+fn run_on_daemon_thread(options: RunOptions, mock_events: Option<PathBuf>) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
+        .thread_stack_size(DAEMON_STACK_SIZE)
         .enable_all()
         .build()
         .context("failed to start the Tokio runtime")?;
@@ -112,14 +126,14 @@ fn run(options: RunOptions, mock_events: Option<PathBuf>) -> Result<()> {
             let source = MockSource::from_jsonl(&path).context("failed to load mock events")?;
             let (watcher_events, _watcher_stop, _watcher_handle) =
                 grabe_watcher::spawn(grabe_watcher::WatcherConfig::default());
-            grabe_daemon::run_loop(daemon, source, watcher_events)
+            Box::pin(grabe_daemon::run_loop(daemon, source, watcher_events))
                 .await
                 .context("daemon event loop failed")
         } else {
             let (watcher_events, _watcher_stop, _watcher_handle) =
                 grabe_watcher::spawn(grabe_watcher::WatcherConfig::default());
             #[cfg(windows)]
-            let result = grabe_daemon::run_loop_with_shutdown(
+            let result = Box::pin(grabe_daemon::run_loop_with_shutdown(
                 daemon,
                 MonitorEventSource::new(EtwMonitorFactory, options.debug_all)
                     .with_bundle_dir(options.bundle_dir.clone()),
@@ -129,7 +143,7 @@ fn run(options: RunOptions, mock_events: Option<PathBuf>) -> Result<()> {
                         tracing::error!(%error, "failed to listen for Ctrl+C");
                     }
                 },
-            )
+            ))
             .await;
             #[cfg(not(windows))]
             let result = grabe_daemon::run_loop(daemon, PendingSource, watcher_events).await;
