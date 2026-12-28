@@ -1152,6 +1152,8 @@ async fn run_loop_inner<S: EventSource, F: Future<Output = ()> + Send>(
                         cmdline_unavailable_percent = percentage(stats.cmdline_unavailable, stats.process_start_events),
                         path_unmapped = stats.path_unmapped,
                         roots_skipped = stats.roots_skipped,
+                        roots_seeded = stats.roots_seeded,
+                        roots_unresolved = stats.roots_unresolved,
                         events_lost_total = stats.events_lost,
                         recorded_events = recorder.as_ref().map_or(0, |r| r.events),
                         recording_errors = recorder.as_ref().map_or(0, |r| r.errors),
@@ -1232,6 +1234,8 @@ async fn run_loop_inner<S: EventSource, F: Future<Output = ()> + Send>(
             cmdline_unavailable_percent = percentage(stats.cmdline_unavailable, stats.process_start_events),
             path_unmapped = stats.path_unmapped,
             roots_skipped = stats.roots_skipped,
+            roots_seeded = stats.roots_seeded,
+            roots_unresolved = stats.roots_unresolved,
             events_lost_total = stats.events_lost,
             recorded_events = recorder.as_ref().map_or(0, |r| r.events),
             recording_errors = recorder.as_ref().map_or(0, |r| r.errors),
@@ -1455,7 +1459,7 @@ mod windows_monitor {
         receiver: mpsc::Receiver<RawEvent>,
         stop: Box<dyn FnMut() -> Result<(), MonitorError> + Send>,
         stats: Box<dyn Fn() -> grabe_interceptor_win::MonitorStats + Send>,
-        add_root: MonitorControl<u32>,
+        add_root: MonitorControl<(u32, Option<std::path::PathBuf>)>,
         add_bundle_dir: BundleDirControl,
     }
 
@@ -1475,7 +1479,9 @@ mod windows_monitor {
                 receiver,
                 stop: Box::new(move || stop_monitor.lock().unwrap().stop()),
                 stats: Box::new(move || stats.stats()),
-                add_root: Box::new(move |pid| root_monitor.lock().unwrap().add_root(pid)),
+                add_root: Box::new(move |(pid, hint)| {
+                    root_monitor.lock().unwrap().add_root(pid, hint.as_deref())
+                }),
                 add_bundle_dir: Box::new(move |path| {
                     bundle_monitor.lock().unwrap().add_bundle_dir(path)
                 }),
@@ -1492,7 +1498,9 @@ mod windows_monitor {
         pub(super) fn from_receiver_with_control(
             receiver: mpsc::Receiver<RawEvent>,
             stop: impl FnMut() -> Result<(), MonitorError> + Send + 'static,
-            add_root: impl FnMut(u32) -> Result<(), MonitorError> + Send + 'static,
+            add_root: impl FnMut((u32, Option<std::path::PathBuf>)) -> Result<(), MonitorError>
+            + Send
+            + 'static,
             add_bundle_dir: impl FnMut(&std::path::Path) -> Result<(), MonitorError> + Send + 'static,
         ) -> Self {
             Self {
@@ -1512,8 +1520,12 @@ mod windows_monitor {
             (self.stats)()
         }
 
-        fn add_root(&mut self, pid: u32) -> Result<(), MonitorError> {
-            (self.add_root)(pid)
+        fn add_root(
+            &mut self,
+            pid: u32,
+            hint: Option<std::path::PathBuf>,
+        ) -> Result<(), MonitorError> {
+            (self.add_root)((pid, hint))
         }
         fn add_bundle_dir(&mut self, path: &std::path::Path) -> Result<(), MonitorError> {
             (self.add_bundle_dir)(path)
@@ -1606,7 +1618,7 @@ mod windows_monitor {
                 .add_bundle_dir(bundle_dir)
                 .map_err(|e| super::monitor_start_error(e, Some(pid)))?;
             monitor
-                .add_root(pid)
+                .add_root(pid, Some(std::path::PathBuf::from("ProcessAttached.exe")))
                 .map_err(|e| super::monitor_start_error(e, Some(pid)))
         }
 
@@ -1848,7 +1860,7 @@ mod windows_monitor_tests {
                     *stops.lock().unwrap() += 1;
                     Ok(())
                 },
-                move |pid| {
+                move |(pid, _hint)| {
                     controls.lock().unwrap().push(format!("root:{pid}"));
                     Ok(())
                 },

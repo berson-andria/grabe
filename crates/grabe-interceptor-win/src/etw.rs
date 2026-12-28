@@ -1,4 +1,7 @@
-use crate::scope::{ProcessScope, add_roots};
+use crate::scope::{
+    BUNDLE_SCAN_MAX_PROCESSES, BUNDLE_SCAN_MAX_TIME, ProcessScope, SnapshotProcess,
+    add_root_from_source, add_roots,
+};
 use crate::{ProcessStartFields, normalize_process_start};
 use grabe_events::{EventKind, RawEvent};
 use std::collections::HashMap;
@@ -29,8 +32,11 @@ use windows_sys::Win32::System::Diagnostics::Etw::{
     PROCESS_TRACE_MODE_REAL_TIME, PROPERTY_DATA_DESCRIPTOR, ProcessTrace, StartTraceW,
     TdhGetProperty, TdhGetPropertySize, WNODE_FLAG_TRACED_GUID,
 };
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
 use windows_sys::Win32::System::Threading::{
-    GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows_sys::core::GUID;
 
@@ -166,6 +172,8 @@ pub struct MonitorStats {
     pub events_lost: u64,
     pub path_unmapped: u64,
     pub roots_skipped: u64,
+    pub roots_unresolved: u64,
+    pub roots_seeded: u64,
     pub children_accepted_via_tombstone: u64,
 }
 
@@ -177,6 +185,8 @@ struct MonitorStatsCounters {
     events_lost: AtomicU64,
     path_unmapped: AtomicU64,
     roots_skipped: AtomicU64,
+    roots_unresolved: AtomicU64,
+    roots_seeded: AtomicU64,
     children_accepted_via_tombstone: AtomicU64,
     locally_dropped: AtomicU64,
     event_ids: Mutex<HashMap<u16, u64>>,
@@ -221,6 +231,8 @@ impl MonitorStatsCounters {
             events_lost: self.events_lost.load(Ordering::Relaxed),
             path_unmapped: self.path_unmapped.load(Ordering::Relaxed),
             roots_skipped: self.roots_skipped.load(Ordering::Relaxed),
+            roots_unresolved: self.roots_unresolved.load(Ordering::Relaxed),
+            roots_seeded: self.roots_seeded.load(Ordering::Relaxed),
             children_accepted_via_tombstone: self
                 .children_accepted_via_tombstone
                 .load(Ordering::Relaxed),
@@ -366,8 +378,10 @@ impl EtwMonitor {
         let mut scope = ProcessScope::new(config.debug_all);
         let stats = Arc::new(MonitorStatsCounters::default());
         if !config.debug_all {
-            let skipped = add_roots(&mut scope, config.root_pids, process_creation_time);
+            let (skipped, unresolved) =
+                add_roots(&mut scope, config.root_pids, lookup_process_identity);
             stats.roots_skipped.store(skipped, Ordering::Relaxed);
+            stats.roots_unresolved.store(unresolved, Ordering::Relaxed);
         }
         let scope = Arc::new(Mutex::new(scope));
 
@@ -501,25 +515,43 @@ impl EtwMonitor {
     }
 
     /// Add a root to this live session. An unavailable PID is counted and skipped.
-    pub fn add_root(&self, pid: u32) -> Result<(), MonitorError> {
-        let Some(creation_time) = process_creation_time(pid) else {
+    pub fn add_root(&self, pid: u32, hint: Option<&std::path::Path>) -> Result<(), MonitorError> {
+        let hint = hint.map(|path| path.to_string_lossy().into_owned());
+        let mut scope = self
+            .scope
+            .lock()
+            .map_err(|_| MonitorError::TrackingStateUnavailable)?;
+        let (resolved, registered) =
+            add_root_from_source(&mut scope, pid, hint.as_deref(), lookup_process_identity);
+        drop(scope);
+        if !resolved {
+            self.stats.roots_unresolved.fetch_add(1, Ordering::Relaxed);
+        }
+        if !registered {
             self.stats.roots_skipped.fetch_add(1, Ordering::Relaxed);
             tracing::warn!(pid, "skipping unavailable monitor root");
-            return Ok(());
-        };
-        self.scope
-            .lock()
-            .map_err(|_| MonitorError::TrackingStateUnavailable)?
-            .add_root(pid, creation_time);
+        }
         Ok(())
     }
 
     /// Register a bundle directory for process-start auto-rooting (maximum four).
     pub fn add_bundle_dir(&self, path: impl AsRef<std::path::Path>) -> Result<(), MonitorError> {
-        self.scope
+        let path = path.as_ref();
+        let path_text = path.to_string_lossy();
+        let mut scope = self
+            .scope
             .lock()
-            .map_err(|_| MonitorError::TrackingStateUnavailable)?
-            .add_bundle_dir(&path.as_ref().to_string_lossy());
+            .map_err(|_| MonitorError::TrackingStateUnavailable)?;
+        scope.add_bundle_dir(&path_text);
+        let seeded = scope.seed_bundle_processes(
+            &path_text,
+            snapshot_running_processes(),
+            BUNDLE_SCAN_MAX_PROCESSES,
+            BUNDLE_SCAN_MAX_TIME,
+        );
+        self.stats
+            .roots_seeded
+            .fetch_add(seeded as u64, Ordering::Relaxed);
         Ok(())
     }
 
@@ -1104,13 +1136,50 @@ fn current_timestamp_ns() -> u64 {
         .unwrap_or(0)
 }
 
-fn process_creation_time(pid: u32) -> Option<u64> {
+fn lookup_process_identity(pid: u32) -> (Option<String>, Option<u64>) {
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if handle == 0 {
-        return None;
+        return (None, None);
     }
     let handle = OwnedProcess(handle);
-    get_creation_time(handle.0)
+    let creation_time = get_creation_time(handle.0);
+    let mut buffer = vec![0u16; 32_768];
+    let mut length = buffer.len() as u32;
+    let success =
+        unsafe { QueryFullProcessImageNameW(handle.0, 0, buffer.as_mut_ptr(), &mut length) };
+    let image_path = (success != 0 && length <= buffer.len() as u32)
+        .then(|| String::from_utf16_lossy(&buffer[..length as usize]));
+    (image_path, creation_time)
+}
+
+fn snapshot_running_processes() -> Vec<SnapshotProcess> {
+    let started = Instant::now();
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == -1isize as HANDLE {
+        return Vec::new();
+    }
+    let snapshot_handle = OwnedProcess(snapshot);
+    let mut entry: PROCESSENTRY32W = unsafe { zeroed() };
+    entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+    let mut result = Vec::new();
+    let mut has_entry = unsafe { Process32FirstW(snapshot_handle.0, &mut entry) } != 0;
+    while has_entry
+        && result.len() < BUNDLE_SCAN_MAX_PROCESSES
+        && started.elapsed() < BUNDLE_SCAN_MAX_TIME
+    {
+        let pid = entry.th32ProcessID;
+        let (path, creation_time) = lookup_process_identity(pid);
+        if let (Some(image_path), Some(creation_time)) = (path, creation_time) {
+            result.push(SnapshotProcess {
+                pid,
+                parent_pid: entry.th32ParentProcessID,
+                creation_time,
+                image_path,
+            });
+        }
+        has_entry = unsafe { Process32NextW(snapshot_handle.0, &mut entry) } != 0;
+    }
+    result
 }
 
 fn get_creation_time(process: HANDLE) -> Option<u64> {
@@ -1197,6 +1266,34 @@ unsafe extern "system" fn console_ctrl_handler(_control_type: u32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "spawns a real Windows ping process"]
+    fn can_resolve_and_add_a_running_ping_process_as_a_root() {
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("ping should start");
+        let pid = child.id();
+        let mut scope = ProcessScope::new(false);
+        let (resolved, registered) =
+            add_root_from_source(&mut scope, pid, None, lookup_process_identity);
+        assert!(resolved && registered);
+        let (accepted, image, _) =
+            scope.process_start(pid + 1, pid, u64::MAX, u64::MAX, "child.exe");
+        assert!(accepted);
+        let image = image.expect("ping parent image should be available");
+        assert!(
+            image.to_ascii_lowercase().ends_with(r"\ping.exe"),
+            "unexpected image path: {image}"
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 
     #[test]
     fn provider_enable_config_is_process_only_at_informational_level() {
