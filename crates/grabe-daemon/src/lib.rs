@@ -402,6 +402,7 @@ pub struct Daemon {
     open_report: OpenReport,
     initial_threats: LoadReport,
     log_dir: PathBuf,
+    data_dir: PathBuf,
     log_key: grabe_logger::Key,
     logger_options: LoggerOptions,
     alerts: broadcast::Sender<DaemonAlert>,
@@ -738,6 +739,7 @@ pub fn start(options: &RunOptions) -> Result<Daemon, DaemonError> {
         open_report,
         initial_threats,
         log_dir,
+        data_dir: paths.data_dir().to_path_buf(),
         log_key: key,
         logger_options,
         alerts,
@@ -827,6 +829,7 @@ async fn run_loop_inner<S: EventSource, F: Future<Output = ()> + Send>(
         mut suppression_updates,
         mut suppression_events,
         log_dir,
+        data_dir,
         log_key,
         logger_options,
         alerts,
@@ -881,6 +884,10 @@ async fn run_loop_inner<S: EventSource, F: Future<Output = ()> + Send>(
     tokio::pin!(heartbeat_tick);
     tokio::pin!(shutdown);
     let mut shutdown_requested = false;
+    let journal_path = data_dir.join("manual-actions.jsonl");
+    let offset_path = data_dir.join("manual-actions.offset");
+    let mut journal_tick = tokio::time::interval(Duration::from_secs(1));
+    journal_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     #[cfg(windows)]
     source.startup()?;
@@ -922,6 +929,14 @@ async fn run_loop_inner<S: EventSource, F: Future<Output = ()> + Send>(
             _ = &mut shutdown, if shutdown_enabled && !shutdown_requested => {
                 shutdown_requested = true;
                 source.stop()?;
+            },
+            _ = journal_tick.tick() => {
+                match ingest_manual_actions(&journal_path, &offset_path) {
+                    Ok(records) => for record in records {
+                        append_resilient(sink.as_mut(), &mut pending, record, &mut recovery, &mut log_outage).await;
+                    },
+                    Err(error) => tracing::warn!(%error, "manual action journal ingest failed"),
+                }
             },
             event = watcher_events.recv(), if watcher_open && !shutdown_requested => match event {
                 Some(WatcherEvent::ProcessAttached(attached)) => {
@@ -1354,6 +1369,64 @@ struct LogRecovery {
     ring_limit: usize,
     alerts: broadcast::Sender<DaemonAlert>,
     dropped: u64,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManualJournalLine {
+    time: chrono::DateTime<Utc>,
+    pid: u32,
+    action: grabe_logger::ManualAction,
+    outcome: grabe_contain::Outcome,
+}
+
+fn ingest_manual_actions(path: &Path, offset_path: &Path) -> std::io::Result<Vec<LogRecord>> {
+    use std::io::{Read, Seek, SeekFrom};
+    const MAX_LINE: usize = 4096;
+    const MAX_PER_SECOND: usize = 100;
+    let mut offset = fs::read_to_string(offset_path)
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    if file.metadata()?.len() < offset {
+        offset = 0;
+    }
+    file.seek(SeekFrom::Start(offset))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let mut records = Vec::new();
+    let mut consumed = 0usize;
+    for chunk in bytes.split_inclusive(|b| *b == b'\n') {
+        if chunk.last() != Some(&b'\n') {
+            break;
+        }
+        consumed += chunk.len();
+        if records.len() >= MAX_PER_SECOND {
+            break;
+        }
+        let line = &chunk[..chunk.len() - 1];
+        if line.len() > MAX_LINE {
+            tracing::warn!("oversize manual action journal line skipped");
+            continue;
+        }
+        match serde_json::from_slice::<ManualJournalLine>(line) {
+            Ok(entry) => records.push(LogRecord::ManualActionReported {
+                timestamp: entry.time,
+                pid: entry.pid,
+                action: entry.action,
+                outcome: entry.outcome,
+            }),
+            Err(_) => tracing::warn!("malformed manual action journal line skipped"),
+        }
+    }
+    offset = offset.saturating_add(consumed as u64);
+    fs::write(offset_path, offset.to_string())?;
+    Ok(records)
 }
 
 fn retain_bounded(pending: &mut VecDeque<LogRecord>, record: LogRecord, limit: usize) -> bool {

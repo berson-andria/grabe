@@ -12,6 +12,7 @@ use std::time::Duration;
 const KEY_FILE: &str = "audit.key";
 const LOG_DIR: &str = "logs";
 const SUPPRESSIONS_FILE: &str = "suppressions.toml";
+const MANUAL_ACTIONS_FILE: &str = "manual-actions.jsonl";
 
 #[derive(Debug, Parser)]
 #[command(name = "grabe", version, about = "grabe security event CLI")]
@@ -147,7 +148,7 @@ fn run(cli: Cli) -> Result<()> {
             yes,
         } => allow(&data_dir, event_id, days, yes)?,
         Command::Suppressions { command } => suppressions(&data_dir, command)?,
-        Command::Contain { command } => contain_action(command)?,
+        Command::Contain { command } => contain_action(&data_dir, command)?,
         Command::Status => status(&data_dir)?,
         Command::Version => println!("grabe {}", env!("CARGO_PKG_VERSION")),
     }
@@ -155,7 +156,7 @@ fn run(cli: Cli) -> Result<()> {
 }
 
 #[cfg(windows)]
-fn contain_action(command: ContainCommand) -> Result<()> {
+fn contain_action(data_dir: &Path, command: ContainCommand) -> Result<()> {
     let (pid, mode, yes) = match command {
         ContainCommand::Kill { pid, yes } => (pid, grabe_contain::Mode::Terminate, yes),
         ContainCommand::Resume { pid, yes } => (pid, grabe_contain::Mode::Resume, yes),
@@ -178,10 +179,54 @@ fn contain_action(command: ContainCommand) -> Result<()> {
         }
     }
     let outcome = backend.contain_current(pid, mode);
+    append_manual_action(
+        data_dir,
+        pid,
+        if mode == grabe_contain::Mode::Terminate {
+            grabe_logger::ManualAction::Kill
+        } else {
+            grabe_logger::ManualAction::Resume
+        },
+        &outcome,
+    )?;
     println!("{outcome:?}");
     if matches!(&outcome, grabe_contain::Outcome::Refused(_)) {
         bail!("containment refused by guard rails");
     }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn append_manual_action(
+    data_dir: &Path,
+    pid: u32,
+    action: grabe_logger::ManualAction,
+    outcome: &grabe_contain::Outcome,
+) -> Result<()> {
+    #[derive(serde::Serialize)]
+    struct Entry<'a> {
+        time: chrono::DateTime<Utc>,
+        pid: u32,
+        action: grabe_logger::ManualAction,
+        outcome: &'a grabe_contain::Outcome,
+    }
+    std::fs::create_dir_all(data_dir)?;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(data_dir.join(MANUAL_ACTIONS_FILE))?;
+    // TODO(windows-acl): protect the journal with a restrictive Windows ACL.
+    serde_json::to_writer(
+        &mut file,
+        &Entry {
+            time: Utc::now(),
+            pid,
+            action,
+            outcome,
+        },
+    )?;
+    file.write_all(b"\n")?;
+    file.sync_data()?;
     Ok(())
 }
 
@@ -205,7 +250,7 @@ fn cli_bundle_dirs() -> Vec<PathBuf> {
 }
 
 #[cfg(not(windows))]
-fn contain_action(_: ContainCommand) -> Result<()> {
+fn contain_action(_: &Path, _: ContainCommand) -> Result<()> {
     bail!("process containment commands are available on Windows only")
 }
 
@@ -383,6 +428,19 @@ fn format_line(line: &LogLine, redact: bool) -> String {
             outcome,
             latency_ms,
             reason.map_or_else(|| "none".to_owned(), |value| format!("{value:?}"))
+        ),
+        LogRecord::ManualActionReported {
+            timestamp,
+            pid,
+            action,
+            outcome,
+        } => format!(
+            "{} seq={} manual {:?} pid={} outcome={:?} (reported by CLI)",
+            timestamp.to_rfc3339(),
+            line.seq,
+            action,
+            pid,
+            outcome
         ),
         other => format!(
             "{} seq={} record={:?}",

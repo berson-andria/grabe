@@ -24,6 +24,7 @@ pub enum Mode {
     Terminate,
 }
 
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     Contained { partial: bool },

@@ -254,6 +254,14 @@ pub enum LogRecord {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<ContainmentReason>,
     },
+    /// A process action reported by the CLI; the daemon does not verify it.
+    ManualActionReported {
+        #[serde(with = "rfc3339_millis")]
+        timestamp: DateTime<Utc>,
+        pid: u32,
+        action: ManualAction,
+        outcome: grabe_contain::Outcome,
+    },
 }
 
 /// Why the daemon requested a containment action.
@@ -262,6 +270,14 @@ pub enum LogRecord {
 pub enum ContainmentReason {
     Direct,
     DescendantOfContained,
+}
+
+/// Closed action vocabulary for CLI reported manual actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManualAction {
+    Kill,
+    Resume,
 }
 
 impl LogRecord {
@@ -281,7 +297,8 @@ impl LogRecord {
             | Self::NlpUnavailable { timestamp }
             | Self::ThreatListLoaded { timestamp, .. }
             | Self::ThreatListRejected { timestamp, .. } => *timestamp,
-            Self::ContainmentAction { timestamp, .. } => *timestamp,
+            Self::ContainmentAction { timestamp, .. }
+            | Self::ManualActionReported { timestamp, .. } => *timestamp,
         }
     }
 }
