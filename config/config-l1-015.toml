@@ -1,0 +1,36 @@
+# config/config.toml   (every number is an INITIAL GUESS — tune with grabe-replay)
+[routing]
+allow_below = 0.2            # score <  0.2           -> Allow
+detonate_up_to = 0.8         # 0.2 <= score <= 0.8    -> Detonate; above -> Alert
+lockdown_alert_above = 0.5   # lockdown thresholds mode (plan D4)
+
+[weights]
+critical = 1.0
+high = 0.8
+medium = 0.5
+l1_exe_outside_bundle = 0.15
+l1_recent_exe = 0.2          # lands exactly on allow_below -> reaches Detonate (plan D13)
+l2_bad_origin = 0.8
+l3b_nlp = 0.5                # multiplied by confidence; Uncertain adds 0
+sandbox_timeout = 0.2
+event_loss = 0.2
+content_truncated = 0.1
+combine = "sum"              # sum | noisy_or  (result is always clamped to 1.0; plan D10)
+
+[correlator]
+windows_secs = [30, 300, 1800]
+max_events_per_tree = 4096
+
+[sandbox]
+timeout_ms = 2000
+max_detonations_per_min = 10
+
+[logger]
+rotate_hours = 24
+rotate_mb = 50
+retention_days = 30
+
+[daemon]
+drop_burst_per_min = 20
+heartbeat_timeout_secs = 5
+memory_ring_events = 4096

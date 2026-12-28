@@ -1,0 +1,359 @@
+[[pattern]]
+id = "P001"
+category = "reverse_shell"
+regex = "bash\\s+-i\\s*>?&?\\s*/dev/tcp/"
+weight = 0.85
+
+[[pattern]]
+id = "P002"
+category = "reverse_shell"
+regex = "nc(?:at)?\\s+.*-e\\s+(?:/bin/|/usr/bin/)?(?:bash|sh|zsh|dash)"
+weight = 0.85
+
+[[pattern]]
+id = "P003"
+category = "reverse_shell"
+regex = "mkfifo\\s+.*(?:nc|ncat|netcat).*(?:bash|sh|zsh)"
+weight = 0.8
+
+[[pattern]]
+id = "P004"
+category = "reverse_shell"
+regex = "python[23]?\\s+-c\\s+.*socket\\.connect\\s*\\("
+weight = 0.85
+
+[[pattern]]
+id = "P005"
+category = "reverse_shell"
+regex = "python[23]?\\s+-c\\s+.*pty\\.spawn"
+weight = 0.8
+
+[[pattern]]
+id = "P006"
+category = "reverse_shell"
+regex = "perl\\s+-e\\s+.*socket\\s*\\("
+weight = 0.85
+
+[[pattern]]
+id = "P007"
+category = "reverse_shell"
+regex = "ruby\\s+-rsocket\\s+-e"
+weight = 0.85
+
+[[pattern]]
+id = "P008"
+category = "reverse_shell"
+regex = "php\\s+-r\\s+.*fsockopen"
+weight = 0.85
+
+[[pattern]]
+id = "P009"
+category = "reverse_shell"
+regex = "socat\\s+.*exec:.*(?:bash|sh|zsh)"
+weight = 0.8
+
+[[pattern]]
+id = "P010"
+category = "reverse_shell"
+regex = "(?i)(?:powershell|pwsh).*Net\\.Sockets\\.TCPClient"
+weight = 0.85
+
+[[pattern]]
+id = "P011"
+category = "reverse_shell"
+regex = "(?i)(?:powershell|pwsh).*IEX\\s*\\(.*DownloadString"
+weight = 0.8
+
+[[pattern]]
+id = "P012"
+category = "exfil"
+regex = "curl\\s+.*-d\\s+@"
+weight = 0.7
+
+[[pattern]]
+id = "P013"
+category = "exfil"
+regex = "find\\s+.*(?:\\.ssh|id_rsa|\\.gnupg|\\.netrc).*curl"
+weight = 0.9
+
+[[pattern]]
+id = "P014"
+category = "exfil"
+regex = "wget\\s+.*--post-(?:data|file)"
+weight = 0.7
+
+[[pattern]]
+id = "P015"
+category = "exfil"
+regex = "cat\\s+(?:/etc/(?:passwd|shadow|hosts)|~/?\\.\\w+)\\s*\\|.*(?:curl|wget|nc)"
+weight = 0.75
+
+[[pattern]]
+id = "P016"
+category = "exfil"
+regex = "(?:env|printenv|export)\\s*.*\\|.*(?:curl|wget|nc|base64)"
+weight = 0.7
+
+[[pattern]]
+id = "P017"
+category = "exfil"
+regex = "(?:cp|cat|sqlite3)\\s+.*(?:cookies\\.sqlite|sessionstore\\.jsonlz4|key[34]\\.db|logins\\.json)"
+weight = 0.8
+
+[[pattern]]
+id = "P018"
+category = "exfil"
+regex = "(?:dnscat|dns-exfil)"
+weight = 0.8
+
+[[pattern]]
+id = "P019"
+category = "download_exec"
+regex = "curl\\s+.*\\|\\s*(?:bash|sh|zsh|dash|python[23]?|perl|ruby)"
+weight = 0.9
+
+[[pattern]]
+id = "P020"
+category = "download_exec"
+regex = "wget\\s+.*\\|\\s*(?:bash|sh|zsh|dash|python[23]?)"
+weight = 0.9
+
+[[pattern]]
+id = "P021"
+category = "download_exec"
+regex = "wget\\s+.*(?:/tmp/|/dev/shm/).*&&\\s*chmod\\s+\\+x"
+weight = 0.7
+
+[[pattern]]
+id = "P022"
+category = "download_exec"
+regex = "curl\\s+.*-[oO]\\s+(?:/tmp/|/dev/shm/)"
+weight = 0.7
+
+[[pattern]]
+id = "P023"
+category = "download_exec"
+regex = "(?i)(?:powershell|pwsh).*DownloadFile.*Start-Process"
+weight = 0.8
+
+[[pattern]]
+id = "P024"
+category = "download_exec"
+regex = "(?i)bitsadmin\\s+/transfer"
+weight = 0.75
+
+[[pattern]]
+id = "P025"
+category = "download_exec"
+regex = "(?i)certutil\\s+.*-urlcache\\s+.*-f\\s+http"
+weight = 0.75
+
+[[pattern]]
+id = "P026"
+category = "persistence"
+regex = "crontab\\s+-[le]|echo\\s+.*\\*.*crontab"
+weight = 0.8
+
+[[pattern]]
+id = "P027"
+category = "persistence"
+regex = "(?:>>|tee\\s+)(?:/etc/cron\\.|/var/spool/cron/)"
+weight = 0.75
+
+[[pattern]]
+id = "P028"
+category = "persistence"
+regex = "(?:cp|mv|tee)\\s+.*\\.service.*(?:/etc/systemd|/usr/lib/systemd|~/.config/systemd)"
+weight = 0.75
+
+[[pattern]]
+id = "P029"
+category = "persistence"
+regex = "(?:>>|tee)\\s+/etc/rc\\.(?:local|d/)"
+weight = 0.7
+
+[[pattern]]
+id = "P030"
+category = "persistence"
+regex = "(?:>>|tee)\\s+~/?\\.\\w*(?:bashrc|profile|bash_profile|zshrc|zprofile)"
+weight = 0.65
+
+[[pattern]]
+id = "P031"
+category = "persistence"
+regex = "(?i)reg(?:\\.exe)?\\s+add.*(?:Run|RunOnce|CurrentVersion\\\\Run)"
+weight = 0.8
+
+[[pattern]]
+id = "P032"
+category = "persistence"
+regex = "(?i)schtasks\\s+/create"
+weight = 0.8
+
+[[pattern]]
+id = "P033"
+category = "persistence"
+regex = "(?i)\\bat\\.exe\\b"
+weight = 0.65
+
+[[pattern]]
+id = "P034"
+category = "persistence"
+regex = "(?:cp|mv|tee)\\s+.*\\.desktop.*(?:autostart|\\.config/autostart)"
+weight = 0.7
+
+[[pattern]]
+id = "P035"
+category = "recon"
+regex = "\\bid\\b|\\bwhoami\\b"
+weight = 0.3
+
+[[pattern]]
+id = "P036"
+category = "recon"
+regex = "\\buname\\s+-[a-zA-Z]*a"
+weight = 0.25
+
+[[pattern]]
+id = "P037"
+category = "recon"
+regex = "\\bhostname\\b|\\buname\\s+-n\\b"
+weight = 0.2
+
+[[pattern]]
+id = "P038"
+category = "recon"
+regex = "\\b(?:ifconfig|ip\\s+addr|ip\\s+a\\b)"
+weight = 0.3
+
+[[pattern]]
+id = "P039"
+category = "recon"
+regex = "cat\\s+/etc/(?:passwd|shadow|group)"
+weight = 0.45
+
+[[pattern]]
+id = "P040"
+category = "recon"
+regex = "\\bps\\s+(?:-[a-zA-Z]*)?(?:aux|ef)\\b"
+weight = 0.2
+
+[[pattern]]
+id = "P041"
+category = "recon"
+regex = "cat\\s+~/?\\.\\w*history\\b|history\\s+-[a-zA-Z]*r"
+weight = 0.4
+
+[[pattern]]
+id = "P042"
+category = "recon"
+regex = "find\\s+/\\s+.*-perm\\s+-[u0-9]*[46]000"
+weight = 0.5
+
+[[pattern]]
+id = "P043"
+category = "recon"
+regex = "\\benv\\b|\\bprintenv\\b|\\bset\\b\\s+(?:--?|\\s*$)"
+weight = 0.3
+
+[[pattern]]
+id = "P044"
+category = "recon"
+regex = "\\b(?:netstat|ss)\\s+.*-[a-zA-Z]*(?:tun|an)"
+weight = 0.25
+
+[[pattern]]
+id = "P045"
+category = "obfuscated"
+regex = "(?:eval|exec)\\s*\\$?\\(.*base64\\s+-d"
+weight = 0.8
+
+[[pattern]]
+id = "P046"
+category = "obfuscated"
+regex = "base64\\s+-d.*\\|\\s*(?:bash|sh|zsh|dash|python[23]?)"
+weight = 0.8
+
+[[pattern]]
+id = "P047"
+category = "obfuscated"
+regex = "\\\\x[0-9a-fA-F]{2}(?:\\\\x[0-9a-fA-F]{2}){4,}"
+weight = 0.7
+
+[[pattern]]
+id = "P048"
+category = "obfuscated"
+regex = "printf\\s+['\\\"]*\\\\\\\\[0-9]+.*\\|\\s*(?:bash|sh)"
+weight = 0.65
+
+[[pattern]]
+id = "P049"
+category = "obfuscated"
+regex = "(?i)(?:powershell|pwsh).*-[Ee]n[Cc](?:odedCommand)?"
+weight = 0.85
+
+[[pattern]]
+id = "P050"
+category = "obfuscated"
+regex = "(?i)(?:powershell|pwsh).*-[Ee]xecution[Pp]olicy\\s+[Bb]ypass"
+weight = 0.75
+
+[[pattern]]
+id = "P051"
+category = "obfuscated"
+regex = "\\$\\{[A-Za-z_]\\w*\\[[0-9]+\\]\\}"
+weight = 0.6
+
+[[pattern]]
+id = "P052"
+category = "obfuscated"
+regex = "(?:rev\\s+<<<|echo.*\\|\\s*rev)\\s*.*(?:bash|sh|curl|wget)"
+weight = 0.6
+
+[[pattern]]
+id = "P053"
+category = "priv_esc"
+regex = "\\bsudo\\s+-[a-zA-Z]*l\\b"
+weight = 0.4
+
+[[pattern]]
+id = "P054"
+category = "priv_esc"
+regex = "\\bsudo\\s+(?:/bin/)?(?:bash|sh|zsh|dash)\\b"
+weight = 0.8
+
+[[pattern]]
+id = "P055"
+category = "priv_esc"
+regex = "\\bsu\\s+-\\s*(?:root)?(?:\\s|$)"
+weight = 0.55
+
+[[pattern]]
+id = "P056"
+category = "priv_esc"
+regex = "find\\s+/\\s+.*-perm\\s+-[u0-9]*4000.*-exec"
+weight = 0.7
+
+[[pattern]]
+id = "P057"
+category = "priv_esc"
+regex = "chmod\\s+[ugo+]*s\\s+(?:/bin/|/usr/bin/)?(?:bash|sh|python)"
+weight = 0.8
+
+[[pattern]]
+id = "P058"
+category = "priv_esc"
+regex = "\\bpkexec\\b.*(?:bash|sh|zsh|id|chmod)"
+weight = 0.7
+
+[[pattern]]
+id = "P059"
+category = "priv_esc"
+regex = "(?i)\\bwmic\\b.*(?:process|call|create)"
+weight = 0.7
+
+[[pattern]]
+id = "P060"
+category = "priv_esc"
+regex = "(?i)\\brunas\\b.*(?:/user:administrator|/savecred)"
+weight = 0.7

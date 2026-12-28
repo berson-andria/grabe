@@ -880,6 +880,7 @@ async fn run_loop_inner<S: EventSource, F: Future<Output = ()> + Send>(
     let mut containment_counts = [0u64; 5];
     let mut descendants_contained = 0u64;
     let mut containment_latencies = Vec::<u64>::new();
+    let mut journal_skips = JournalSkipCounts::default();
     let heartbeat_tick = tokio::time::interval(Duration::from_millis(100));
     tokio::pin!(heartbeat_tick);
     tokio::pin!(shutdown);
@@ -898,6 +899,25 @@ async fn run_loop_inner<S: EventSource, F: Future<Output = ()> + Send>(
     tokio::pin!(stats_tick);
     let recording_tick = tokio::time::interval(Duration::from_secs(1));
     tokio::pin!(recording_tick);
+
+    // Drain actions recorded while the daemon was stopped before processing
+    // live events. The persisted byte offset makes the first interval tick a no-op.
+    match ingest_manual_actions(&journal_path, &offset_path) {
+        Ok(batch) => {
+            journal_skips.add(batch.skips);
+            for record in batch.records {
+                append_resilient(
+                    sink.as_mut(),
+                    &mut pending,
+                    record,
+                    &mut recovery,
+                    &mut log_outage,
+                )
+                .await;
+            }
+        }
+        Err(error) => tracing::warn!(%error, "manual action journal ingest failed"),
+    }
 
     loop {
         tokio::select! {
@@ -932,8 +952,11 @@ async fn run_loop_inner<S: EventSource, F: Future<Output = ()> + Send>(
             },
             _ = journal_tick.tick() => {
                 match ingest_manual_actions(&journal_path, &offset_path) {
-                    Ok(records) => for record in records {
+                    Ok(batch) => {
+                      journal_skips.add(batch.skips);
+                      for record in batch.records {
                         append_resilient(sink.as_mut(), &mut pending, record, &mut recovery, &mut log_outage).await;
+                      }
                     },
                     Err(error) => tracing::warn!(%error, "manual action journal ingest failed"),
                 }
@@ -1158,6 +1181,7 @@ async fn run_loop_inner<S: EventSource, F: Future<Output = ()> + Send>(
                     let maximum = *sorted.last().unwrap_or(&0);
                     tracing::info!(contained = containment_counts[0], descendants_contained, dry_run = containment_counts[1], refused = containment_counts[2], identity_mismatch = containment_counts[3], already_exited = containment_counts[4], median_latency_ms = median, maximum_latency_ms = maximum, "containment summary");
                 }
+                tracing::info!(malformed = journal_skips.malformed, oversize = journal_skips.oversize, unknown_key = journal_skips.unknown_key, rate_capped = journal_skips.rate_capped, "manual action journal skip summary");
                 if let Some(stats) = source.monitor_stats() {
                     tracing::info!(
                         events_seen = stats.events_seen,
@@ -1239,6 +1263,13 @@ async fn run_loop_inner<S: EventSource, F: Future<Output = ()> + Send>(
         median_latency_ms = median,
         maximum_latency_ms = maximum,
         "containment shutdown summary"
+    );
+    tracing::info!(
+        malformed = journal_skips.malformed,
+        oversize = journal_skips.oversize,
+        unknown_key = journal_skips.unknown_key,
+        rate_capped = journal_skips.rate_capped,
+        "manual action journal shutdown summary"
     );
     if let Some(stats) = source.monitor_stats() {
         tracing::info!(
@@ -1380,7 +1411,29 @@ struct ManualJournalLine {
     outcome: grabe_contain::Outcome,
 }
 
-fn ingest_manual_actions(path: &Path, offset_path: &Path) -> std::io::Result<Vec<LogRecord>> {
+#[derive(Clone, Copy, Debug, Default)]
+struct JournalSkipCounts {
+    malformed: u64,
+    oversize: u64,
+    unknown_key: u64,
+    rate_capped: u64,
+}
+
+impl JournalSkipCounts {
+    fn add(&mut self, other: Self) {
+        self.malformed = self.malformed.saturating_add(other.malformed);
+        self.oversize = self.oversize.saturating_add(other.oversize);
+        self.unknown_key = self.unknown_key.saturating_add(other.unknown_key);
+        self.rate_capped = self.rate_capped.saturating_add(other.rate_capped);
+    }
+}
+
+struct ManualJournalBatch {
+    records: Vec<LogRecord>,
+    skips: JournalSkipCounts,
+}
+
+fn ingest_manual_actions(path: &Path, offset_path: &Path) -> std::io::Result<ManualJournalBatch> {
     use std::io::{Read, Seek, SeekFrom};
     const MAX_LINE: usize = 4096;
     const MAX_PER_SECOND: usize = 100;
@@ -1390,7 +1443,12 @@ fn ingest_manual_actions(path: &Path, offset_path: &Path) -> std::io::Result<Vec
         .unwrap_or(0);
     let mut file = match fs::File::open(path) {
         Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ManualJournalBatch {
+                records: Vec::new(),
+                skips: JournalSkipCounts::default(),
+            });
+        }
         Err(e) => return Err(e),
     };
     if file.metadata()?.len() < offset {
@@ -1400,18 +1458,22 @@ fn ingest_manual_actions(path: &Path, offset_path: &Path) -> std::io::Result<Vec
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
     let mut records = Vec::new();
+    let mut skips = JournalSkipCounts::default();
     let mut consumed = 0usize;
+    let mut lines = 0usize;
     for chunk in bytes.split_inclusive(|b| *b == b'\n') {
         if chunk.last() != Some(&b'\n') {
             break;
         }
         consumed += chunk.len();
-        if records.len() >= MAX_PER_SECOND {
-            break;
+        lines += 1;
+        if lines > MAX_PER_SECOND {
+            skips.rate_capped = skips.rate_capped.saturating_add(1);
+            continue;
         }
         let line = &chunk[..chunk.len() - 1];
         if line.len() > MAX_LINE {
-            tracing::warn!("oversize manual action journal line skipped");
+            skips.oversize = skips.oversize.saturating_add(1);
             continue;
         }
         match serde_json::from_slice::<ManualJournalLine>(line) {
@@ -1421,12 +1483,15 @@ fn ingest_manual_actions(path: &Path, offset_path: &Path) -> std::io::Result<Vec
                 action: entry.action,
                 outcome: entry.outcome,
             }),
-            Err(_) => tracing::warn!("malformed manual action journal line skipped"),
+            Err(error) if error.to_string().contains("unknown field") => {
+                skips.unknown_key = skips.unknown_key.saturating_add(1)
+            }
+            Err(_) => skips.malformed = skips.malformed.saturating_add(1),
         }
     }
     offset = offset.saturating_add(consumed as u64);
     fs::write(offset_path, offset.to_string())?;
-    Ok(records)
+    Ok(ManualJournalBatch { records, skips })
 }
 
 fn retain_bounded(pending: &mut VecDeque<LogRecord>, record: LogRecord, limit: usize) -> bool {
@@ -2242,5 +2307,69 @@ impl EventSource for MockSource {
 
     fn expects_heartbeat(&self) -> bool {
         false
+    }
+}
+
+#[cfg(test)]
+mod manual_journal_tests {
+    use super::*;
+    use grabe_logger::{Key, verify_dir};
+
+    fn entry(action: &str, pid: u32) -> String {
+        format!(
+            r#"{{"time":"2025-01-02T03:04:05Z","pid":{pid},"action":"{action}","outcome":"dry_run"}}"#
+        )
+    }
+
+    #[test]
+    fn journal_skips_are_counted_and_offset_survives_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("manual-actions.jsonl");
+        let offset = dir.path().join("manual-actions.offset");
+        let mut content = String::new();
+        content.push_str("{bad json}\n");
+        content.push_str(&format!("{}\n", "x".repeat(4097)));
+        content.push_str(r#"{"time":"2025-01-02T03:04:05Z","pid":1,"action":"kill","outcome":"dry_run","surprise":true}"#);
+        content.push('\n');
+        content.push_str(&entry("kill", 42));
+        content.push('\n');
+        fs::write(&journal, content).unwrap();
+        let first = ingest_manual_actions(&journal, &offset).unwrap();
+        assert_eq!(first.skips.malformed, 1);
+        assert_eq!(first.skips.oversize, 1);
+        assert_eq!(first.skips.unknown_key, 1);
+        assert!(matches!(
+            first.records.as_slice(),
+            [LogRecord::ManualActionReported { pid: 42, .. }]
+        ));
+        let second = ingest_manual_actions(&journal, &offset).unwrap();
+        assert!(second.records.is_empty());
+
+        let log_dir = dir.path().join("logs");
+        let key = Key::from_bytes([7; 32]);
+        let mut logger = Logger::open_dir(&log_dir, key.clone(), LoggerOptions::default())
+            .unwrap()
+            .0;
+        for record in first.records {
+            logger.append(record).unwrap();
+        }
+        drop(logger);
+        assert!(verify_dir(&log_dir, &key).unwrap().ok);
+    }
+
+    #[test]
+    fn rate_capped_lines_are_counted_and_consumed() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("manual-actions.jsonl");
+        let offset = dir.path().join("manual-actions.offset");
+        let mut content = (0..101)
+            .map(|pid| entry("kill", pid) + "\n")
+            .collect::<String>();
+        fs::write(&journal, &content).unwrap();
+        let batch = ingest_manual_actions(&journal, &offset).unwrap();
+        assert_eq!(batch.records.len(), 100);
+        assert_eq!(batch.skips.rate_capped, 1);
+        content.clear();
+        fs::write(&journal, content).unwrap();
     }
 }

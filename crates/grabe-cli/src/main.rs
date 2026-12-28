@@ -196,7 +196,6 @@ fn contain_action(data_dir: &Path, command: ContainCommand) -> Result<()> {
     Ok(())
 }
 
-#[cfg(windows)]
 fn append_manual_action(
     data_dir: &Path,
     pid: u32,
@@ -211,10 +210,16 @@ fn append_manual_action(
         outcome: &'a grabe_contain::Outcome,
     }
     std::fs::create_dir_all(data_dir)?;
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(data_dir.join(MANUAL_ACTIONS_FILE))?;
+    let path = data_dir.join(MANUAL_ACTIONS_FILE);
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    // TODO(windows-acl): protect the journal with a restrictive Windows ACL.
     // TODO(windows-acl): protect the journal with a restrictive Windows ACL.
     serde_json::to_writer(
         &mut file,
@@ -740,6 +745,24 @@ mod tests {
     }
 
     #[test]
+    fn tail_marks_manual_actions_as_cli_reported() {
+        let line = LogLine {
+            seq: 8,
+            record: LogRecord::ManualActionReported {
+                timestamp: Utc::now(),
+                pid: 99,
+                action: grabe_logger::ManualAction::Resume,
+                outcome: grabe_contain::Outcome::DryRun,
+            },
+            prev_hmac: String::new(),
+            hmac: String::new(),
+        };
+        let rendered = format_line(&line, false);
+        assert!(rendered.contains("(reported by CLI)"));
+        assert!(rendered.contains("manual Resume pid=99"));
+    }
+
+    #[test]
     fn parses_manual_containment_commands() {
         let kill = Cli::try_parse_from(["grabe", "contain", "kill", "42", "--yes"]).unwrap();
         assert!(matches!(
@@ -758,6 +781,41 @@ mod tests {
                 }
             }
         ));
+    }
+
+    #[test]
+    fn manual_action_appends_one_journal_line_and_never_opens_audit_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let outcome = grabe_contain::Outcome::DryRun;
+        append_manual_action(dir.path(), 42, grabe_logger::ManualAction::Kill, &outcome).unwrap();
+        let journal = dir.path().join(MANUAL_ACTIONS_FILE);
+        let contents = std::fs::read_to_string(&journal).unwrap();
+        assert_eq!(contents.lines().count(), 1);
+        let value: serde_json::Value = serde_json::from_str(contents.trim()).unwrap();
+        assert_eq!(value["pid"], 42);
+        assert_eq!(value["action"], "kill");
+        assert!(!dir.path().join(KEY_FILE).exists());
+        assert!(!dir.path().join(LOG_DIR).exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(journal).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
+
+    #[test]
+    fn guard_rail_refusal_appends_only_refused_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let refused = grabe_contain::Outcome::Refused("protected pid".into());
+        append_manual_action(dir.path(), 1, grabe_logger::ManualAction::Kill, &refused).unwrap();
+        let contents = std::fs::read_to_string(dir.path().join(MANUAL_ACTIONS_FILE)).unwrap();
+        assert_eq!(contents.lines().count(), 1);
+        assert!(contents.contains("protected pid"));
+        assert!(!dir.path().join(KEY_FILE).exists());
+        assert!(!dir.path().join(LOG_DIR).exists());
     }
 
     #[test]

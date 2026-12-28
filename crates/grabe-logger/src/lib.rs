@@ -1612,6 +1612,100 @@ mod tests {
     }
 
     #[test]
+    fn manual_action_reported_has_stable_golden_json_and_verifies() {
+        let record = LogRecord::ManualActionReported {
+            timestamp: timestamp(1_700_000_001),
+            pid: 42,
+            action: ManualAction::Kill,
+            outcome: grabe_contain::Outcome::Refused("protected pid".into()),
+        };
+        assert_eq!(
+            serde_json::to_string(&record).unwrap(),
+            r#"{"kind":"ManualActionReported","timestamp":"2023-11-14T22:13:21.000Z","pid":42,"action":"kill","outcome":{"refused":"protected pid"}}"#
+        );
+        let dir = tempdir().unwrap();
+        let key = test_key();
+        let path = dir.path().join("manual.jsonl");
+        write_log(&path, &key, vec![record]);
+        assert!(verify_dir(dir.path(), &key).unwrap().ok);
+    }
+
+    #[test]
+    fn every_legacy_record_variant_has_golden_json() {
+        let records = vec![
+            event_record(1, 1_700_000_000, 0.1, Decision::Allow),
+            LogRecord::EventLoss {
+                timestamp: timestamp(1_700_000_002),
+                count: 7,
+            },
+            LogRecord::DaemonRestarted {
+                timestamp: timestamp(1_700_000_003),
+                gap_secs: 42,
+            },
+            LogRecord::HookHeartbeatLost {
+                timestamp: timestamp(1_700_000_004),
+            },
+            LogRecord::NlpUnavailable {
+                timestamp: timestamp(1_700_000_005),
+            },
+            LogRecord::ThreatListLoaded {
+                timestamp: timestamp(1_700_000_006),
+                files: vec![],
+            },
+            LogRecord::ThreatListRejected {
+                timestamp: timestamp(1_700_000_007),
+                error: "bad list".into(),
+                files: vec![],
+            },
+            LogRecord::ContainmentAction {
+                timestamp: timestamp(1_700_000_008),
+                event_id: 1,
+                pid: 42,
+                mode: grabe_contain::Mode::Terminate,
+                outcome: grabe_contain::Outcome::Contained { partial: false },
+                latency_ms: 17,
+                reason: None,
+            },
+        ];
+        let actual = records
+            .iter()
+            .map(|record| serde_json::to_string(record).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            actual[1],
+            r#"{"kind":"EventLoss","timestamp":"2023-11-14T22:13:22.000Z","count":7}"#
+        );
+        assert_eq!(
+            actual[2],
+            r#"{"kind":"DaemonRestarted","timestamp":"2023-11-14T22:13:23.000Z","gap_secs":42}"#
+        );
+        assert_eq!(
+            actual[3],
+            r#"{"kind":"HookHeartbeatLost","timestamp":"2023-11-14T22:13:24.000Z"}"#
+        );
+        assert_eq!(
+            actual[4],
+            r#"{"kind":"NlpUnavailable","timestamp":"2023-11-14T22:13:25.000Z"}"#
+        );
+        assert_eq!(
+            actual[5],
+            r#"{"kind":"ThreatListLoaded","timestamp":"2023-11-14T22:13:26.000Z","files":[]}"#
+        );
+        assert_eq!(
+            actual[6],
+            r#"{"kind":"ThreatListRejected","timestamp":"2023-11-14T22:13:27.000Z","error":"bad list","files":[]}"#
+        );
+        assert_eq!(
+            actual[7],
+            r#"{"kind":"ContainmentAction","timestamp":"2023-11-14T22:13:28.000Z","event_id":1,"pid":42,"mode":"terminate","outcome":"contained","latency_ms":17}"#
+        );
+        assert_eq!(
+            actual[0],
+            r#"{"kind":"Event","timestamp":"2023-11-14T22:13:20.000Z","event":{"id":1,"event":{"pid":101,"ppid":1,"uid":1000,"timestamp_ns":1700000000000000000,"cgroup_id":0,"session_id":0,"event_kind":"ProcessSpawn","exe_path":"/opt/tor-browser/Browser/firefox","parent_exe":"","cmdline":"event-1","cwd":"","calling_address":0,"flags":0},"score":0.1,"tags":16,"matched_rules":[]},"decision":"Allow","extra_tags":["tag-1"],"suppressed_by":null}"#
+        );
+    }
+
+    #[test]
     fn flipped_byte_is_detected() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("audit.jsonl");

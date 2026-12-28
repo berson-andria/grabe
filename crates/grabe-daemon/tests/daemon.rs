@@ -119,6 +119,50 @@ fn shutdown_drains_mock_events_and_leaves_a_valid_log() {
 }
 
 #[test]
+fn journal_written_while_daemon_stopped_is_ingested_at_start() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.data_dir.join("manual-actions.jsonl"),
+        "{\"time\":\"2025-01-02T03:04:05Z\",\"pid\":77,\"action\":\"resume\",\"outcome\":\"dry_run\"}\n",
+    )
+    .unwrap();
+    fs::OpenOptions::new()
+        .append(true)
+        .open(fixture.data_dir.join("manual-actions.jsonl"))
+        .unwrap()
+        .sync_all()
+        .unwrap();
+    let daemon = start(&fixture.options()).unwrap();
+    let (_watcher_tx, watcher_rx) = tokio::sync::mpsc::channel(1);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        run_loop_with_shutdown(
+            daemon,
+            MockSource::from_events(Vec::new()),
+            watcher_rx,
+            async {},
+        )
+        .await
+        .unwrap();
+    });
+    let paths = DataPaths::new(&fixture.data_dir);
+    let key = load_key(&paths.key_path()).unwrap();
+    let report = verify_dir(&paths.log_dir(), &key).unwrap();
+    assert!(report.ok, "{report:?}");
+    let lines = read_log(&report.per_file.last().unwrap().path);
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| matches!(line.record, LogRecord::ManualActionReported { pid: 77, .. }))
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn init_creates_key_and_refuses_to_overwrite() {
     let root = tempfile::tempdir().unwrap();
     let data_dir = root.path().join("data");

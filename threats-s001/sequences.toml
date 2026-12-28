@@ -1,0 +1,6 @@
+[[sequence]]
+id = "Q001"
+description = "Download, make executable, run (same path) within the window"
+window_secs = 300
+steps = ["download", "make_executable", "exec_same_path"]
+weight = 0.9
