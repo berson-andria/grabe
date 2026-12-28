@@ -171,6 +171,9 @@ pub struct RunOptions {
 
 const DESCENDANT_CAP: usize = 4096;
 const DESCENDANT_WINDOW_NS: u64 = 60_000_000_000;
+const CONTAINED_TTL: Duration = Duration::from_secs(120);
+const CONTAINED_CAP: usize = 4096;
+const PROCESS_IDENTITY_CAP: usize = 8192;
 #[derive(Default)]
 struct BoundedDescendants {
     rows: HashMap<u32, (u32, u64)>,
@@ -212,10 +215,115 @@ impl BoundedDescendants {
         }
         out
     }
+}
 
-    fn start_time(&self, pid: u32) -> Option<u64> {
-        self.rows.get(&pid).map(|(_, timestamp)| *timestamp)
+#[derive(Default)]
+struct ContainedSet {
+    rows: VecDeque<(u32, u64, Instant)>,
+}
+
+impl ContainedSet {
+    fn prune(&mut self, now: Instant) {
+        self.rows.retain(|(_, _, inserted)| {
+            now.checked_duration_since(*inserted)
+                .is_some_and(|age| age < CONTAINED_TTL)
+        });
     }
+
+    fn contains(&mut self, pid: u32, start_ns: u64, now: Instant) -> bool {
+        self.prune(now);
+        self.rows
+            .iter()
+            .any(|(stored_pid, stored_start, _)| *stored_pid == pid && *stored_start == start_ns)
+    }
+
+    fn insert(&mut self, pid: u32, start_ns: u64, now: Instant) {
+        self.prune(now);
+        self.rows.retain(|(stored_pid, _, _)| *stored_pid != pid);
+        self.rows.push_back((pid, start_ns, now));
+        while self.rows.len() > CONTAINED_CAP {
+            self.rows.pop_front();
+        }
+    }
+}
+
+#[derive(Default)]
+struct ProcessIdentities {
+    rows: HashMap<u32, (u64, Instant)>,
+    order: VecDeque<u32>,
+}
+
+impl ProcessIdentities {
+    fn observe(&mut self, pid: u32, start_ns: u64, now: Instant) {
+        self.rows.retain(|_, (_, inserted)| {
+            now.checked_duration_since(*inserted)
+                .is_some_and(|age| age < CONTAINED_TTL)
+        });
+        self.order.retain(|old_pid| self.rows.contains_key(old_pid));
+        self.rows.remove(&pid);
+        self.order.retain(|existing| *existing != pid);
+        self.rows.insert(pid, (start_ns, now));
+        self.order.push_back(pid);
+        while self.rows.len() > PROCESS_IDENTITY_CAP {
+            if let Some(old) = self.order.pop_front() {
+                self.rows.remove(&old);
+            }
+        }
+    }
+
+    fn start_time(&self, pid: u32, now: Instant) -> Option<u64> {
+        self.rows.get(&pid).and_then(|(start_ns, inserted)| {
+            now.checked_duration_since(*inserted)
+                .filter(|age| *age < CONTAINED_TTL)
+                .map(|_| *start_ns)
+        })
+    }
+}
+
+struct ContainmentLog {
+    record: LogRecord,
+    contained: Option<grabe_contain::Target>,
+}
+
+#[derive(Clone, Copy)]
+struct ProcessArrival {
+    pid: u32,
+    ppid: u32,
+    start_ns: u64,
+    parent_start_ns: Option<u64>,
+}
+
+fn contain_on_arrival(
+    contained: &mut ContainedSet,
+    backend: &dyn Containment,
+    mode: grabe_contain::Mode,
+    arrival: ProcessArrival,
+    now: Instant,
+) -> Option<(
+    grabe_contain::Target,
+    grabe_logger::ContainmentReason,
+    grabe_contain::Outcome,
+)> {
+    let parent_start_ns = arrival.parent_start_ns?;
+    if !contained.contains(arrival.ppid, parent_start_ns, now) {
+        return None;
+    }
+    let target = grabe_contain::Target {
+        pid: arrival.pid,
+        expected_start_unix_ns: arrival.start_ns,
+    };
+    let outcome = backend.contain(target, mode);
+    if matches!(
+        outcome,
+        grabe_contain::Outcome::Contained { .. } | grabe_contain::Outcome::DryRun
+    ) {
+        contained.insert(target.pid, target.expected_start_unix_ns, now);
+    }
+    Some((
+        target,
+        grabe_logger::ContainmentReason::DescendantOfContained,
+        outcome,
+    ))
 }
 
 /// Errors raised during startup and while handling an event.
@@ -763,8 +871,11 @@ async fn run_loop_inner<S: EventSource, F: Future<Output = ()> + Send>(
     let mut drop_alerted = false;
     let mut loss_window = VecDeque::<(Instant, u64)>::new();
     let mut process_children = BoundedDescendants::default();
-    let (containment_tx, mut containment_rx) = mpsc::unbounded_channel::<LogRecord>();
+    let mut process_identities = ProcessIdentities::default();
+    let (containment_tx, mut containment_rx) = mpsc::unbounded_channel::<ContainmentLog>();
+    let mut contained_set = ContainedSet::default();
     let mut containment_counts = [0u64; 5];
+    let mut descendants_contained = 0u64;
     let mut containment_latencies = Vec::<u64>::new();
     let heartbeat_tick = tokio::time::interval(Duration::from_millis(100));
     tokio::pin!(heartbeat_tick);
@@ -784,10 +895,19 @@ async fn run_loop_inner<S: EventSource, F: Future<Output = ()> + Send>(
     loop {
         tokio::select! {
             biased;
-            Some(record) = containment_rx.recv() => {
-                if let LogRecord::ContainmentAction { outcome, latency_ms, .. } = &record {
+            Some(item) = containment_rx.recv() => {
+                let ContainmentLog { record, contained } = item;
+                if let Some(target) = contained {
+                    contained_set.insert(target.pid, target.expected_start_unix_ns, Instant::now());
+                }
+                if let LogRecord::ContainmentAction { outcome, latency_ms, reason, .. } = &record {
+                    if *reason == Some(grabe_logger::ContainmentReason::DescendantOfContained)
+                        && matches!(outcome, grabe_contain::Outcome::Contained { .. })
+                    {
+                        descendants_contained = descendants_contained.saturating_add(1);
+                    }
                     match outcome {
-                        grabe_contain::Outcome::Contained => containment_counts[0] += 1,
+                        grabe_contain::Outcome::Contained { .. } => containment_counts[0] += 1,
                         grabe_contain::Outcome::DryRun => containment_counts[1] += 1,
                         grabe_contain::Outcome::Refused(_) => containment_counts[2] += 1,
                         grabe_contain::Outcome::IdentityMismatch => containment_counts[3] += 1,
@@ -937,9 +1057,19 @@ async fn run_loop_inner<S: EventSource, F: Future<Output = ()> + Send>(
                             heartbeat_outage = false;
                         }
                         _ => {
-                            if raw.event_kind == EventKind::ProcessSpawn {
+                            let arrival_containment = if raw.event_kind == EventKind::ProcessSpawn {
                                 process_children.observe(raw.pid, raw.ppid, raw.timestamp_ns);
-                            }
+                                let identity_now = Instant::now();
+                                process_identities.observe(raw.pid, raw.timestamp_ns, identity_now);
+                                let parent_start = process_identities.start_time(raw.ppid, identity_now);
+                                contain_mode.and_then(|mode| contain_on_arrival(
+                                    &mut contained_set,
+                                    containment.as_ref(),
+                                    mode,
+                                    ProcessArrival { pid: raw.pid, ppid: raw.ppid, start_ns: raw.timestamp_ns, parent_start_ns: parent_start },
+                                    Instant::now(),
+                                ))
+                            } else { None };
                             let raw_pid = raw.pid;
                             let raw_timestamp = raw.timestamp_ns;
                             let id = next_event_id;
@@ -959,23 +1089,42 @@ async fn run_loop_inner<S: EventSource, F: Future<Output = ()> + Send>(
                                 },
                                 suppressed_by: info.suppressed_by,
                             };
-                            if body.decision == Decision::Block && let Some(mode) = contain_mode {
+                            if body.decision == Decision::Block && arrival_containment.is_none() && let Some(mode) = contain_mode {
                                 let targets = process_children.descendants(raw_pid);
                                 let backend = Arc::clone(&containment);
-                                let target = grabe_contain::Target { pid: raw_pid, expected_start_unix_ns: process_children.start_time(raw_pid).unwrap_or(raw_timestamp) };
+                                let target = grabe_contain::Target { pid: raw_pid, expected_start_unix_ns: process_identities.start_time(raw_pid, Instant::now()).unwrap_or(raw_timestamp) };
                                 let tx = containment_tx.clone();
                                 let event_id = body.event.id;
                                 let event_seconds = raw_timestamp / 1_000_000_000;
                                 let event_nanos = (raw_timestamp % 1_000_000_000) as u32;
                                 tokio::task::spawn_blocking(move || {
-                                    for target in std::iter::once(target).chain(targets) {
+                                    for (target, reason) in std::iter::once((target, grabe_logger::ContainmentReason::Direct)).chain(targets.into_iter().map(|target| (target, grabe_logger::ContainmentReason::DescendantOfContained))) {
                                         let outcome = backend.contain(target, mode);
                                         let now = Utc::now();
                                         let event_time = chrono::DateTime::from_timestamp(event_seconds as i64, event_nanos).unwrap_or(now);
                                         let latency_ms = u64::try_from((now - event_time).num_milliseconds().max(0)).unwrap_or(u64::MAX);
-                                        let _ = tx.send(LogRecord::ContainmentAction { timestamp: now, event_id, pid: target.pid, mode, outcome, latency_ms });
+                                        let contained = matches!(outcome, grabe_contain::Outcome::Contained { .. } | grabe_contain::Outcome::DryRun).then_some(target);
+                                        let record = LogRecord::ContainmentAction { timestamp: now, event_id, pid: target.pid, mode, outcome, latency_ms, reason: Some(reason) };
+                                        let _ = tx.send(ContainmentLog { record, contained });
                                     }
                                 });
+                            }
+                            if let (Some(mode), Some((target, reason, outcome))) = (contain_mode, arrival_containment) {
+                                let now = Utc::now();
+                                let record = LogRecord::ContainmentAction {
+                                    timestamp: now,
+                                    event_id: body.event.id,
+                                    pid: target.pid,
+                                    mode,
+                                    outcome: outcome.clone(),
+                                    latency_ms: 0,
+                                    reason: Some(reason),
+                                };
+                                let contained = matches!(outcome, grabe_contain::Outcome::Contained { .. } | grabe_contain::Outcome::DryRun).then_some(target);
+                                if let Some(target) = contained {
+                                    contained_set.insert(target.pid, target.expected_start_unix_ns, Instant::now());
+                                }
+                                append_resilient(sink.as_mut(), &mut pending, record, &mut recovery, &mut log_outage).await;
                             }
                             if matches!(body.decision, Decision::Alert(AlertLevel::High)) {
                                 broadcast_alert(&alerts, DaemonAlert::Event(Box::new(body.clone())));
@@ -992,7 +1141,7 @@ async fn run_loop_inner<S: EventSource, F: Future<Output = ()> + Send>(
                     sorted.sort_unstable();
                     let median = sorted[sorted.len() / 2];
                     let maximum = *sorted.last().unwrap_or(&0);
-                    tracing::info!(contained = containment_counts[0], dry_run = containment_counts[1], refused = containment_counts[2], identity_mismatch = containment_counts[3], already_exited = containment_counts[4], median_latency_ms = median, maximum_latency_ms = maximum, "containment summary");
+                    tracing::info!(contained = containment_counts[0], descendants_contained, dry_run = containment_counts[1], refused = containment_counts[2], identity_mismatch = containment_counts[3], already_exited = containment_counts[4], median_latency_ms = median, maximum_latency_ms = maximum, "containment summary");
                 }
                 if let Some(stats) = source.monitor_stats() {
                     tracing::info!(
@@ -1023,15 +1172,25 @@ async fn run_loop_inner<S: EventSource, F: Future<Output = ()> + Send>(
     }
 
     drop(containment_tx);
-    while let Some(record) = containment_rx.recv().await {
+    while let Some(item) = containment_rx.recv().await {
+        let ContainmentLog { record, contained } = item;
+        if let Some(target) = contained {
+            contained_set.insert(target.pid, target.expected_start_unix_ns, Instant::now());
+        }
         if let LogRecord::ContainmentAction {
             outcome,
             latency_ms,
+            reason,
             ..
         } = &record
         {
+            if *reason == Some(grabe_logger::ContainmentReason::DescendantOfContained)
+                && matches!(outcome, grabe_contain::Outcome::Contained { .. })
+            {
+                descendants_contained = descendants_contained.saturating_add(1);
+            }
             match outcome {
-                grabe_contain::Outcome::Contained => containment_counts[0] += 1,
+                grabe_contain::Outcome::Contained { .. } => containment_counts[0] += 1,
                 grabe_contain::Outcome::DryRun => containment_counts[1] += 1,
                 grabe_contain::Outcome::Refused(_) => containment_counts[2] += 1,
                 grabe_contain::Outcome::IdentityMismatch => containment_counts[3] += 1,
@@ -1055,6 +1214,7 @@ async fn run_loop_inner<S: EventSource, F: Future<Output = ()> + Send>(
     let maximum = sorted.last().copied().unwrap_or(0);
     tracing::info!(
         contained = containment_counts[0],
+        descendants_contained,
         dry_run = containment_counts[1],
         refused = containment_counts[2],
         identity_mismatch = containment_counts[3],
@@ -1506,6 +1666,133 @@ pub use windows_monitor::{EtwMonitorFactory, MonitorEventSource, MonitorFactory,
 #[cfg(test)]
 mod containment_tests {
     use super::*;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct MockContainment(Mutex<Vec<grabe_contain::Target>>);
+
+    impl Containment for MockContainment {
+        fn contain(
+            &self,
+            target: grabe_contain::Target,
+            _: grabe_contain::Mode,
+        ) -> grabe_contain::Outcome {
+            self.0.lock().unwrap().push(target);
+            grabe_contain::Outcome::Contained { partial: false }
+        }
+    }
+
+    fn target(pid: u32, start: u64) -> grabe_contain::Target {
+        grabe_contain::Target {
+            pid,
+            expected_start_unix_ns: start,
+        }
+    }
+
+    #[test]
+    fn late_child_of_contained_process_is_contained() {
+        let backend = MockContainment::default();
+        let now = Instant::now();
+        let mut set = ContainedSet::default();
+        set.insert(10, 1_000, now);
+        let action = contain_on_arrival(
+            &mut set,
+            &backend,
+            grabe_contain::Mode::Suspend,
+            ProcessArrival {
+                pid: 11,
+                ppid: 10,
+                start_ns: 2_000,
+                parent_start_ns: Some(1_000),
+            },
+            now,
+        )
+        .unwrap();
+        assert_eq!(action.0, target(11, 2_000));
+        assert_eq!(
+            action.1,
+            grabe_logger::ContainmentReason::DescendantOfContained
+        );
+        assert_eq!(
+            action.2,
+            grabe_contain::Outcome::Contained { partial: false }
+        );
+        assert_eq!(backend.0.lock().unwrap().as_slice(), &[target(11, 2_000)]);
+        assert!(set.contains(11, 2_000, now));
+    }
+
+    #[test]
+    fn child_of_unrelated_pid_is_not_contained() {
+        let backend = MockContainment::default();
+        let now = Instant::now();
+        let mut set = ContainedSet::default();
+        set.insert(10, 1_000, now);
+        assert!(
+            contain_on_arrival(
+                &mut set,
+                &backend,
+                grabe_contain::Mode::Suspend,
+                ProcessArrival {
+                    pid: 11,
+                    ppid: 20,
+                    start_ns: 2_000,
+                    parent_start_ns: Some(3_000)
+                },
+                now
+            )
+            .is_none()
+        );
+        assert!(backend.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn contained_set_expires_entries_after_ttl() {
+        let now = Instant::now();
+        let mut set = ContainedSet::default();
+        set.insert(10, 1_000, now);
+        assert!(set.contains(10, 1_000, now + CONTAINED_TTL - Duration::from_nanos(1)));
+        assert!(!set.contains(10, 1_000, now + CONTAINED_TTL));
+    }
+
+    #[test]
+    fn contained_set_does_not_match_reused_pid() {
+        let backend = MockContainment::default();
+        let now = Instant::now();
+        let mut set = ContainedSet::default();
+        set.insert(10, 1_000, now);
+        assert!(!set.contains(10, 9_000, now));
+        assert!(
+            contain_on_arrival(
+                &mut set,
+                &backend,
+                grabe_contain::Mode::Suspend,
+                ProcessArrival {
+                    pid: 11,
+                    ppid: 10,
+                    start_ns: 2_000,
+                    parent_start_ns: Some(9_000)
+                },
+                now
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn contained_set_is_bounded() {
+        let now = Instant::now();
+        let mut set = ContainedSet::default();
+        for pid in 1..=(CONTAINED_CAP as u32 + 25) {
+            set.insert(pid, u64::from(pid), now);
+        }
+        assert_eq!(set.rows.len(), CONTAINED_CAP);
+        assert!(!set.contains(1, 1, now));
+        assert!(set.contains(
+            CONTAINED_CAP as u32 + 25,
+            u64::from(CONTAINED_CAP as u32 + 25),
+            now
+        ));
+    }
 
     #[test]
     fn descendant_tracking_is_bounded_and_finds_observed_children() {

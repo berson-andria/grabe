@@ -47,6 +47,10 @@ enum Command {
         #[command(subcommand)]
         command: SuppressionsCommand,
     },
+    Contain {
+        #[command(subcommand)]
+        command: ContainCommand,
+    },
     Status,
     Version,
 }
@@ -81,6 +85,19 @@ enum LogCommand {
 enum SuppressionsCommand {
     List,
     Remove { id: String },
+}
+#[derive(Debug, Subcommand)]
+enum ContainCommand {
+    Kill {
+        pid: u32,
+        #[arg(long)]
+        yes: bool,
+    },
+    Resume {
+        pid: u32,
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 fn main() {
@@ -130,10 +147,66 @@ fn run(cli: Cli) -> Result<()> {
             yes,
         } => allow(&data_dir, event_id, days, yes)?,
         Command::Suppressions { command } => suppressions(&data_dir, command)?,
+        Command::Contain { command } => contain_action(command)?,
         Command::Status => status(&data_dir)?,
         Command::Version => println!("grabe {}", env!("CARGO_PKG_VERSION")),
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn contain_action(command: ContainCommand) -> Result<()> {
+    let (pid, mode, yes) = match command {
+        ContainCommand::Kill { pid, yes } => (pid, grabe_contain::Mode::Terminate, yes),
+        ContainCommand::Resume { pid, yes } => (pid, grabe_contain::Mode::Resume, yes),
+    };
+    let guards = grabe_contain::GuardRails::for_current_process(cli_bundle_dirs());
+    let backend = grabe_contain::NativeContainment::new(guards);
+    let verb = if mode == grabe_contain::Mode::Terminate {
+        "terminate"
+    } else {
+        "resume"
+    };
+    println!("Will {verb} process {pid}.");
+    if !yes {
+        print!("Continue? [y/N] ");
+        io::stdout().flush()?;
+        let mut answer = String::new();
+        io::stdin().lock().read_line(&mut answer)?;
+        if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            bail!("cancelled");
+        }
+    }
+    let outcome = backend.contain_current(pid, mode);
+    println!("{outcome:?}");
+    if matches!(&outcome, grabe_contain::Outcome::Refused(_)) {
+        bail!("containment refused by guard rails");
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn cli_bundle_dirs() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(path) = std::env::var_os("TOR_BROWSER_DIR") {
+        paths.push(PathBuf::from(path));
+    }
+    for (variable, tail) in [
+        ("LOCALAPPDATA", "Tor Browser"),
+        ("PROGRAMFILES", "Tor Browser"),
+        ("USERPROFILE", "Desktop\\Tor Browser"),
+        ("USERPROFILE", "Downloads\\Tor Browser"),
+    ] {
+        if let Some(base) = std::env::var_os(variable) {
+            paths.push(PathBuf::from(base).join(tail));
+        }
+    }
+    paths
+}
+
+#[cfg(not(windows))]
+fn contain_action(_: ContainCommand) -> Result<()> {
+    bail!("process containment commands are available on Windows only")
 }
 
 fn default_data_dir() -> PathBuf {
@@ -299,15 +372,17 @@ fn format_line(line: &LogLine, redact: bool) -> String {
             mode,
             outcome,
             latency_ms,
+            reason,
         } => format!(
-            "{} seq={} containment event={} pid={} mode={:?} outcome={:?} latency={}ms",
+            "{} seq={} containment event={} pid={} mode={:?} outcome={:?} latency={}ms reason={}",
             timestamp.to_rfc3339(),
             line.seq,
             event_id,
             pid,
             mode,
             outcome,
-            latency_ms
+            latency_ms,
+            reason.map_or_else(|| "none".to_owned(), |value| format!("{value:?}"))
         ),
         other => format!(
             "{} seq={} record={:?}",
@@ -595,6 +670,7 @@ mod tests {
                 mode: grabe_contain::Mode::Suspend,
                 outcome: grabe_contain::Outcome::IdentityMismatch,
                 latency_ms: 31,
+                reason: None,
             },
             prev_hmac: String::new(),
             hmac: String::new(),
@@ -602,6 +678,28 @@ mod tests {
         let rendered = format_line(&line, false);
         assert!(rendered.contains("containment event=12 pid=99"));
         assert!(rendered.contains("IdentityMismatch latency=31ms"));
+        assert!(rendered.contains("reason=none"));
+    }
+
+    #[test]
+    fn parses_manual_containment_commands() {
+        let kill = Cli::try_parse_from(["grabe", "contain", "kill", "42", "--yes"]).unwrap();
+        assert!(matches!(
+            kill.command,
+            Command::Contain {
+                command: ContainCommand::Kill { pid: 42, yes: true }
+            }
+        ));
+        let resume = Cli::try_parse_from(["grabe", "contain", "resume", "42"]).unwrap();
+        assert!(matches!(
+            resume.command,
+            Command::Contain {
+                command: ContainCommand::Resume {
+                    pid: 42,
+                    yes: false
+                }
+            }
+        ));
     }
 
     #[test]

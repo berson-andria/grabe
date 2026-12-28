@@ -251,7 +251,17 @@ pub enum LogRecord {
         mode: grabe_contain::Mode,
         outcome: grabe_contain::Outcome,
         latency_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<ContainmentReason>,
     },
+}
+
+/// Why the daemon requested a containment action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContainmentReason {
+    Direct,
+    DescendantOfContained,
 }
 
 impl LogRecord {
@@ -1549,14 +1559,39 @@ mod tests {
                     event_id: 1,
                     pid: 42,
                     mode: grabe_contain::Mode::Terminate,
-                    outcome: grabe_contain::Outcome::Contained,
+                    outcome: grabe_contain::Outcome::Contained { partial: false },
                     latency_ms: 17,
+                    reason: None,
                 },
             ],
         );
         let report = verify(bytes.as_slice(), &key);
         assert!(report.ok, "{report:?}");
         assert_eq!(report.lines, 2);
+    }
+
+    #[test]
+    fn containment_action_without_reason_keeps_legacy_json_and_verifies() {
+        let record = LogRecord::ContainmentAction {
+            timestamp: timestamp(1_700_000_001),
+            event_id: 1,
+            pid: 42,
+            mode: grabe_contain::Mode::Terminate,
+            outcome: grabe_contain::Outcome::Contained { partial: false },
+            latency_ms: 17,
+            reason: None,
+        };
+        let serialized = serde_json::to_string(&record).unwrap();
+        assert_eq!(
+            serialized,
+            r#"{"kind":"ContainmentAction","timestamp":"2023-11-14T22:13:21.000Z","event_id":1,"pid":42,"mode":"terminate","outcome":"contained","latency_ms":17}"#
+        );
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("old-shape.jsonl");
+        let key = test_key();
+        write_log(&path, &key, vec![record]);
+        assert!(verify_dir(path.parent().unwrap(), &key).unwrap().ok);
     }
 
     #[test]
