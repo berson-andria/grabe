@@ -4,7 +4,7 @@ description = "Browser process directly spawned a shell"
 kind = "process_spawn"
 parent_exe = ['(?i)[\\/](firefox|firefox\.real|firefox\.exe|tor-browser)$']
 exe = ['(?i)[\\/](sh|bash|dash|zsh|cmd\.exe|powershell\.exe|pwsh\.exe)$']
-weight = 0.6
+weight = 0.85
 severity = "high"
 tags = ["KNOWN_THREAT"]
 
