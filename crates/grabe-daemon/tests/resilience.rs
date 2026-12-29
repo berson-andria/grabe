@@ -14,6 +14,8 @@ use std::{
     time::Duration,
 };
 
+static RESILIENCE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[derive(Clone)]
 struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
 
@@ -185,6 +187,7 @@ fn logger_for(data: &Path) -> (RealLoggerSink, Key) {
 
 #[tokio::test]
 async fn append_outage_buffers_bounded_ring_then_flushes_and_continues() {
+    let _test_lock = RESILIENCE_TEST_LOCK.lock().await;
     let fixture = Fixture::new("[daemon]\nmemory_ring_events = 2\n");
     let daemon = fixture.start();
     let mut alerts = daemon.subscribe_alerts();
@@ -229,6 +232,7 @@ async fn append_outage_buffers_bounded_ring_then_flushes_and_continues() {
 
 #[tokio::test]
 async fn reopen_failure_keeps_monitoring_and_alerts_once_for_the_outage() {
+    let _test_lock = RESILIENCE_TEST_LOCK.lock().await;
     let fixture = Fixture::new("");
     let daemon = fixture.start();
     let mut alerts = daemon.subscribe_alerts();
@@ -272,8 +276,13 @@ async fn reopen_failure_keeps_monitoring_and_alerts_once_for_the_outage() {
     assert_eq!(failures, 1, "one logger alert for the continuous outage");
 }
 
-#[tokio::test]
-async fn mock_event_loss_is_broadcast_and_logged_as_a_one_line_warn() {
+#[test]
+fn mock_event_loss_is_broadcast_and_logged_as_a_one_line_warn() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _test_lock = runtime.block_on(RESILIENCE_TEST_LOCK.lock());
     let fixture = Fixture::new("");
     let daemon = fixture.start();
     let mut alerts = daemon.subscribe_alerts();
@@ -283,27 +292,31 @@ async fn mock_event_loss_is_broadcast_and_logged_as_a_one_line_warn() {
         .with_max_level(tracing::Level::WARN)
         .with_writer(CaptureWriter(Arc::clone(&captured)))
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
-    run_loop_with_sink(
-        daemon,
-        grabe_daemon::MockSource::from_events(vec![RawEvent::new(
-            0,
-            0,
-            0,
-            1,
-            EventKind::EventLoss { count: 1 },
-        )]),
-        closed_watcher(),
-        FailingSink(Arc::new(Mutex::new(SinkState::default()))),
-    )
-    .await
-    .unwrap();
+    tracing::subscriber::with_default(subscriber, || {
+        tracing::callsite::rebuild_interest_cache();
+        runtime.block_on(async {
+            run_loop_with_sink(
+                daemon,
+                grabe_daemon::MockSource::from_events(vec![RawEvent::new(
+                    0,
+                    0,
+                    0,
+                    1,
+                    EventKind::EventLoss { count: 1 },
+                )]),
+                closed_watcher(),
+                FailingSink(Arc::new(Mutex::new(SinkState::default()))),
+            )
+            .await
+            .unwrap();
+        });
+    });
     assert!(matches!(
         alerts.try_recv(),
         Ok(DaemonAlert::EventLoss { count: 1 })
     ));
     let output = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
-    assert!(output.contains("WARN"));
+    assert!(output.contains("WARN"), "captured output: {output:?}");
     assert!(output.contains("ETW reported 1 lost events"));
     assert_eq!(output.lines().count(), 1);
     assert!(!output.contains("command"));
@@ -311,6 +324,7 @@ async fn mock_event_loss_is_broadcast_and_logged_as_a_one_line_warn() {
 
 #[tokio::test]
 async fn recovery_uses_real_logger_flushes_ring_in_order_and_verifies() {
+    let _test_lock = RESILIENCE_TEST_LOCK.lock().await;
     let fixture = Fixture::new("");
     let daemon = fixture.start();
     let (real_sink, key) = logger_for(&fixture.data);
@@ -379,6 +393,7 @@ async fn recovery_uses_real_logger_flushes_ring_in_order_and_verifies() {
 
 #[tokio::test(start_paused = true)]
 async fn heartbeat_monitor_alerts_for_missing_and_stopped_heartbeats_once_and_rearms() {
+    let _test_lock = RESILIENCE_TEST_LOCK.lock().await;
     let fixture = Fixture::new("[daemon]\nheartbeat_timeout_secs = 1\n");
     let daemon = fixture.start();
     let mut alerts = daemon.subscribe_alerts();
@@ -418,6 +433,7 @@ async fn heartbeat_monitor_alerts_for_missing_and_stopped_heartbeats_once_and_re
 
 #[tokio::test(start_paused = true)]
 async fn heartbeat_timeout_starts_before_first_heartbeat_but_not_for_unmonitored_sources() {
+    let _test_lock = RESILIENCE_TEST_LOCK.lock().await;
     let fixture = Fixture::new("[daemon]\nheartbeat_timeout_secs = 1\n");
     let daemon = fixture.start();
     let mut alerts = daemon.subscribe_alerts();
