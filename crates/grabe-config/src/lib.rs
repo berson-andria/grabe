@@ -184,7 +184,8 @@ impl Default for WeightsConfig {
             critical: 1.0,
             high: 0.8,
             medium: 0.5,
-            l1_exe_outside_bundle: 0.3,
+            // Keep this identical to config/config.toml; shipped_config_matches_defaults enforces it.
+            l1_exe_outside_bundle: 0.15,
             l1_recent_exe: 0.2,
             l2_bad_origin: 0.8,
             l3b_nlp: 0.5,

@@ -300,6 +300,15 @@ mod tests {
         threats::ThreatSet::load_dir(directory.path()).unwrap().0
     }
 
+    fn structural_rule_weight(threats: &threats::ThreatSet, id: &str) -> f32 {
+        threats
+            .structural
+            .iter()
+            .find(|rule| rule.id == id)
+            .unwrap()
+            .weight
+    }
+
     fn process_event(parent_exe: &str, exe: &str) -> RawEvent {
         let mut event = RawEvent::new(1234, 1, 1000, 0, EventKind::ProcessSpawn);
         event.set_parent_exe(parent_exe);
@@ -330,6 +339,7 @@ mod tests {
     #[tokio::test]
     async fn s001_matches_known_browser_parent_and_shell_child() {
         let threats = Arc::new(l0_test_threats());
+        let expected_score = structural_rule_weight(&threats, "S001");
         let analyzer = Analyzer::new(
             Arc::new(Config::default()),
             AnalyzerContext::default(),
@@ -351,7 +361,7 @@ mod tests {
                 .iter()
                 .any(|id| id.as_str() == "S001")
         );
-        assert_eq!(classified.score, 0.6);
+        assert_eq!(classified.score, expected_score);
     }
 
     #[tokio::test]

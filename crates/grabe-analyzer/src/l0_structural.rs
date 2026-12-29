@@ -106,6 +106,15 @@ mod tests {
         ThreatSet::load_dir(directory.path()).unwrap().0
     }
 
+    fn structural_rule_weight(threats: &ThreatSet, id: &str) -> f32 {
+        threats
+            .structural
+            .iter()
+            .find(|rule| rule.id == id)
+            .unwrap()
+            .weight
+    }
+
     fn threats(structural: &str) -> ThreatSet {
         let directory = tempfile::tempdir().unwrap();
         fs::write(directory.path().join("structural.toml"), structural).unwrap();
@@ -143,6 +152,7 @@ mod tests {
     #[test]
     fn s001_matches_browser_parent_and_shell_child() {
         let threats = shipped_threats();
+        let expected_score = structural_rule_weight(&threats, "S001");
 
         let outcome = evaluate_process(
             &threats,
@@ -150,7 +160,7 @@ mod tests {
             r"C:\Windows\System32\cmd.exe",
         );
 
-        assert_eq!(outcome.score, 0.6);
+        assert_eq!(outcome.score, expected_score);
         assert!(outcome.tags.contains(ThreatTags::KNOWN_THREAT));
         assert!(outcome.rules.iter().any(|id| id == "S001"));
     }
@@ -185,6 +195,7 @@ mod tests {
     #[test]
     fn s001_matches_paths_with_both_separator_styles() {
         let threats = shipped_threats();
+        let expected_score = structural_rule_weight(&threats, "S001");
 
         for (parent, exe) in [
             (r"C:\Browser\firefox.exe", r"C:\Windows\System32\cmd.exe"),
@@ -195,7 +206,7 @@ mod tests {
             ),
         ] {
             let outcome = evaluate_process(&threats, parent, exe);
-            assert_eq!(outcome.score, 0.6, "parent={parent} exe={exe}");
+            assert_eq!(outcome.score, expected_score, "parent={parent} exe={exe}");
             assert!(
                 outcome.rules.iter().any(|id| id == "S001"),
                 "parent={parent} exe={exe}"
