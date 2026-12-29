@@ -169,6 +169,137 @@ pub struct RunOptions {
     pub contain_mode: Option<grabe_contain::Mode>,
 }
 
+/// In-memory ETW timing carried beside a raw event. Never serialized.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct EventTiming {
+    pub event_time_ns: u64,
+    pub callback_time_ns: u64,
+    pub handoff_time_ns: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SourcedEvent {
+    pub raw: RawEvent,
+    pub timing: EventTiming,
+}
+impl From<RawEvent> for SourcedEvent {
+    fn from(raw: RawEvent) -> Self {
+        Self {
+            raw,
+            timing: EventTiming::default(),
+        }
+    }
+}
+impl PartialEq<RawEvent> for SourcedEvent {
+    fn eq(&self, other: &RawEvent) -> bool {
+        self.raw == *other
+    }
+}
+
+const LATENCY_BUCKETS: usize = 64;
+#[derive(Clone)]
+struct LatencyHistogram {
+    buckets: [u64; LATENCY_BUCKETS],
+    count: u64,
+    max: u64,
+}
+impl Default for LatencyHistogram {
+    fn default() -> Self {
+        Self {
+            buckets: [0; LATENCY_BUCKETS],
+            count: 0,
+            max: 0,
+        }
+    }
+}
+impl LatencyHistogram {
+    fn record(&mut self, value_ms: u64) {
+        let bucket = if value_ms == 0 {
+            0
+        } else {
+            (64 - value_ms.leading_zeros() as usize).min(LATENCY_BUCKETS - 1)
+        };
+        self.buckets[bucket] = self.buckets[bucket].saturating_add(1);
+        self.count = self.count.saturating_add(1);
+        self.max = self.max.max(value_ms);
+    }
+    fn percentile(&self, numerator: u64, denominator: u64) -> u64 {
+        if self.count == 0 {
+            return 0;
+        }
+        let rank = self
+            .count
+            .saturating_mul(numerator)
+            .div_ceil(denominator)
+            .max(1);
+        let mut seen = 0u64;
+        for (index, count) in self.buckets.iter().enumerate() {
+            seen = seen.saturating_add(*count);
+            if seen >= rank {
+                return if index == 0 { 0 } else { 1u64 << (index - 1) };
+            }
+        }
+        self.max
+    }
+}
+
+#[derive(Default)]
+struct LatencySummary {
+    etw_delivery: LatencyHistogram,
+    pipeline: LatencyHistogram,
+    action: LatencyHistogram,
+}
+impl LatencySummary {
+    fn log(&self, window: &str) {
+        for (stage, hist) in [
+            ("etw_delivery_ms", &self.etw_delivery),
+            ("pipeline_ms", &self.pipeline),
+            ("action_ms", &self.action),
+        ] {
+            tracing::info!(
+                window,
+                stage,
+                count = hist.count,
+                median = hist.percentile(50, 100),
+                p95 = hist.percentile(95, 100),
+                maximum = hist.max,
+                "latency summary"
+            );
+        }
+    }
+}
+
+fn elapsed_ms(start: Instant, end: Instant) -> u64 {
+    end.checked_duration_since(start)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64
+}
+
+const ACTION_START_CAP: usize = 4096;
+#[derive(Default)]
+struct ActionStarts {
+    rows: HashMap<u64, (Instant, Instant)>,
+    order: VecDeque<u64>,
+}
+impl ActionStarts {
+    fn insert(&mut self, id: u64, analyzer_done: Instant, policy_done: Instant) {
+        self.rows.remove(&id);
+        self.order.retain(|old| *old != id);
+        self.rows.insert(id, (analyzer_done, policy_done));
+        self.order.push_back(id);
+        while self.rows.len() > ACTION_START_CAP {
+            if let Some(old) = self.order.pop_front() {
+                self.rows.remove(&old);
+            }
+        }
+    }
+    fn remove(&mut self, id: u64) -> Option<(Instant, Instant)> {
+        self.order.retain(|old| *old != id);
+        self.rows.remove(&id)
+    }
+}
+
 const DESCENDANT_CAP: usize = 4096;
 const DESCENDANT_WINDOW_NS: u64 = 60_000_000_000;
 const CONTAINED_TTL: Duration = Duration::from_secs(120);
@@ -880,6 +1011,8 @@ async fn run_loop_inner<S: EventSource, F: Future<Output = ()> + Send>(
     let mut containment_counts = [0u64; 5];
     let mut descendants_contained = 0u64;
     let mut containment_latencies = Vec::<u64>::new();
+    let mut latencies = LatencySummary::default();
+    let mut action_starts = ActionStarts::default();
     let mut journal_skips = JournalSkipCounts::default();
     let heartbeat_tick = tokio::time::interval(Duration::from_millis(100));
     tokio::pin!(heartbeat_tick);
@@ -924,6 +1057,13 @@ async fn run_loop_inner<S: EventSource, F: Future<Output = ()> + Send>(
             biased;
             Some(item) = containment_rx.recv() => {
                 let ContainmentLog { record, contained } = item;
+                if let LogRecord::ContainmentAction { event_id, .. } = &record
+                    && let Some((analyzer_done, policy_done)) = action_starts.remove(*event_id)
+                {
+                    let action_done = Instant::now();
+                    latencies.action.record(elapsed_ms(policy_done, action_done));
+                    tracing::trace!(event_id = *event_id, analyzer_ms = elapsed_ms(analyzer_done, policy_done), action_ms = elapsed_ms(policy_done, action_done), "event stage timestamps");
+                }
                 if let Some(target) = contained {
                     contained_set.insert(target.pid, target.expected_start_unix_ns, Instant::now());
                 }
@@ -1067,7 +1207,8 @@ async fn run_loop_inner<S: EventSource, F: Future<Output = ()> + Send>(
                 }
             }
             event = source.next() => match event {
-                Some(raw) => {
+                Some(sourced) => {
+                    let SourcedEvent { raw, timing } = sourced;
                     if let Some(recorder) = &mut recorder {
                         recorder.record(&raw);
                     }
@@ -1112,8 +1253,17 @@ async fn run_loop_inner<S: EventSource, F: Future<Output = ()> + Send>(
                             let raw_timestamp = raw.timestamp_ns;
                             let id = next_event_id;
                             next_event_id = next_event_id.saturating_add(1);
+                            let analyzer_start = Instant::now();
                             let classified = Box::pin(analyzer.classify(id, raw)).await?;
+                            let analyzer_done = Instant::now();
                             let info = policy.decide(&classified, None);
+                            let decision_done = Instant::now();
+                            let pipeline_ms = elapsed_ms(analyzer_start, decision_done);
+                            latencies.pipeline.record(pipeline_ms);
+                            let event_ms = |ns: u64| ns / 1_000_000;
+                            if timing.event_time_ns != 0 && timing.callback_time_ns >= timing.event_time_ns {
+                                latencies.etw_delivery.record(event_ms(timing.callback_time_ns - timing.event_time_ns));
+                            }
                             let body = LogEntryBody {
                                 timestamp: Utc::now(),
                                 event: classified,
@@ -1128,6 +1278,7 @@ async fn run_loop_inner<S: EventSource, F: Future<Output = ()> + Send>(
                                 suppressed_by: info.suppressed_by,
                             };
                             if body.decision == Decision::Block && arrival_containment.is_none() && let Some(mode) = contain_mode {
+                                action_starts.insert(id, analyzer_done, decision_done);
                                 let targets = process_children.descendants(raw_pid);
                                 let backend = Arc::clone(&containment);
                                 let target = grabe_contain::Target { pid: raw_pid, expected_start_unix_ns: process_identities.start_time(raw_pid, Instant::now()).unwrap_or(raw_timestamp) };
@@ -1174,6 +1325,8 @@ async fn run_loop_inner<S: EventSource, F: Future<Output = ()> + Send>(
                 None => break,
             },
             _ = stats_tick.tick(), if !shutdown_requested => {
+                latencies.log("60s");
+                latencies = LatencySummary::default();
                 if !containment_latencies.is_empty() {
                     let mut sorted = containment_latencies.clone();
                     sorted.sort_unstable();
@@ -1188,6 +1341,8 @@ async fn run_loop_inner<S: EventSource, F: Future<Output = ()> + Send>(
                         event_ids = ?stats.event_ids,
                         events_ignored = stats.events_ignored,
                         cmdline_unavailable = stats.cmdline_unavailable,
+                        cmdline_over_50ms = stats.cmdline_over_50ms,
+                        cmdline_median_ms = stats.cmdline_median_ms,
                         cmdline_unavailable_percent = percentage(stats.cmdline_unavailable, stats.process_start_events),
                         path_unmapped = stats.path_unmapped,
                         roots_skipped = stats.roots_skipped,
@@ -1264,6 +1419,7 @@ async fn run_loop_inner<S: EventSource, F: Future<Output = ()> + Send>(
         maximum_latency_ms = maximum,
         "containment shutdown summary"
     );
+    latencies.log("shutdown");
     tracing::info!(
         malformed = journal_skips.malformed,
         oversize = journal_skips.oversize,
@@ -1277,6 +1433,8 @@ async fn run_loop_inner<S: EventSource, F: Future<Output = ()> + Send>(
             event_ids = ?stats.event_ids,
             events_ignored = stats.events_ignored,
             cmdline_unavailable = stats.cmdline_unavailable,
+            cmdline_over_50ms = stats.cmdline_over_50ms,
+            cmdline_median_ms = stats.cmdline_median_ms,
             cmdline_unavailable_percent = percentage(stats.cmdline_unavailable, stats.process_start_events),
             path_unmapped = stats.path_unmapped,
             roots_skipped = stats.roots_skipped,
@@ -1550,7 +1708,7 @@ fn previous_run_gap(file: &Path) -> u64 {
 /// (rather than a concrete ETW/eBPF type) lets the loop be driven by a recording
 /// in tests.
 pub trait EventSource {
-    fn next(&mut self) -> impl Future<Output = Option<RawEvent>> + Send;
+    fn next(&mut self) -> impl Future<Output = Option<SourcedEvent>> + Send;
 
     #[cfg(windows)]
     fn startup(&mut self) -> Result<(), DaemonError> {
@@ -1584,8 +1742,7 @@ pub trait EventSource {
 
 #[cfg(windows)]
 mod windows_monitor {
-    use super::{DaemonError, EventSource};
-    use grabe_events::RawEvent;
+    use super::{DaemonError, EventSource, EventTiming, SourcedEvent};
     use grabe_interceptor_win::{EtwMonitor, MonitorConfig, MonitorError};
     use tokio::sync::mpsc;
 
@@ -1594,7 +1751,7 @@ mod windows_monitor {
         Box<dyn for<'a> FnMut(&'a std::path::Path) -> Result<(), MonitorError> + Send>;
 
     pub struct MonitorHandle {
-        receiver: mpsc::Receiver<RawEvent>,
+        receiver: mpsc::Receiver<grabe_interceptor_win::TimedEvent>,
         stop: Box<dyn FnMut() -> Result<(), MonitorError> + Send>,
         stats: Box<dyn Fn() -> grabe_interceptor_win::MonitorStats + Send>,
         add_root: MonitorControl<(u32, Option<std::path::PathBuf>)>,
@@ -1627,14 +1784,14 @@ mod windows_monitor {
         }
 
         pub fn from_receiver(
-            receiver: mpsc::Receiver<RawEvent>,
+            receiver: mpsc::Receiver<grabe_interceptor_win::TimedEvent>,
             stop: impl FnMut() -> Result<(), MonitorError> + Send + 'static,
         ) -> Self {
             Self::from_receiver_with_control(receiver, stop, |_| Ok(()), |_| Ok(()))
         }
 
         pub(super) fn from_receiver_with_control(
-            receiver: mpsc::Receiver<RawEvent>,
+            receiver: mpsc::Receiver<grabe_interceptor_win::TimedEvent>,
             stop: impl FnMut() -> Result<(), MonitorError> + Send + 'static,
             add_root: impl FnMut((u32, Option<std::path::PathBuf>)) -> Result<(), MonitorError>
             + Send
@@ -1733,9 +1890,16 @@ mod windows_monitor {
     }
 
     impl<F: MonitorFactory> EventSource for MonitorEventSource<F> {
-        async fn next(&mut self) -> Option<RawEvent> {
+        async fn next(&mut self) -> Option<SourcedEvent> {
             match self.monitor.as_mut() {
-                Some(monitor) => monitor.receiver.recv().await,
+                Some(monitor) => monitor.receiver.recv().await.map(|event| SourcedEvent {
+                    raw: event.event,
+                    timing: EventTiming {
+                        event_time_ns: event.timing.event_time_ns,
+                        callback_time_ns: event.timing.callback_time_ns,
+                        handoff_time_ns: event.timing.handoff_time_ns,
+                    },
+                }),
                 None => std::future::pending().await,
             }
         }
@@ -2121,7 +2285,7 @@ mod windows_monitor_tests {
 pub struct PendingSource;
 
 impl EventSource for PendingSource {
-    async fn next(&mut self) -> Option<RawEvent> {
+    async fn next(&mut self) -> Option<SourcedEvent> {
         std::future::pending().await
     }
 
@@ -2270,6 +2434,46 @@ mod recording_tests {
     }
 }
 
+#[cfg(test)]
+mod latency_tests {
+    use super::*;
+
+    #[test]
+    fn histogram_percentiles_and_capacity_are_bounded() {
+        let mut histogram = LatencyHistogram::default();
+        for value in 1..=100 {
+            histogram.record(value);
+        }
+        assert_eq!(histogram.count, 100);
+        assert_eq!(histogram.percentile(50, 100), 32);
+        assert_eq!(histogram.percentile(95, 100), 64);
+        assert_eq!(histogram.max, 100);
+        assert_eq!(histogram.buckets.len(), LATENCY_BUCKETS);
+    }
+
+    #[test]
+    fn fake_clock_stage_arithmetic_is_non_negative_and_millisecond_based() {
+        let start = Instant::now();
+        let analyzer_done = start + Duration::from_millis(12);
+        let policy_done = analyzer_done + Duration::from_millis(7);
+        assert_eq!(elapsed_ms(start, analyzer_done), 12);
+        assert_eq!(elapsed_ms(analyzer_done, policy_done), 7);
+        assert_eq!(elapsed_ms(policy_done, analyzer_done), 0);
+    }
+
+    #[test]
+    fn action_start_tracking_evicts_old_event_ids_at_its_cap() {
+        let mut starts = ActionStarts::default();
+        let now = Instant::now();
+        for id in 0..(ACTION_START_CAP as u64 + 5) {
+            starts.insert(id, now, now);
+        }
+        assert_eq!(starts.rows.len(), ACTION_START_CAP);
+        assert!(starts.remove(0).is_none());
+        assert!(starts.remove(ACTION_START_CAP as u64 + 4).is_some());
+    }
+}
+
 impl MockSource {
     pub fn from_events(events: Vec<RawEvent>) -> Self {
         Self {
@@ -2301,8 +2505,8 @@ impl MockSource {
 }
 
 impl EventSource for MockSource {
-    async fn next(&mut self) -> Option<RawEvent> {
-        self.events.next()
+    async fn next(&mut self) -> Option<SourcedEvent> {
+        self.events.next().map(SourcedEvent::from)
     }
 
     fn expects_heartbeat(&self) -> bool {

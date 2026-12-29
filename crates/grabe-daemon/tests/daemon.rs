@@ -282,8 +282,8 @@ fn mock_source_replays_jsonl_events() {
         .unwrap();
     runtime.block_on(async {
         let mut source = MockSource::from_jsonl(&path).unwrap();
-        assert_eq!(source.next().await, Some(first));
-        assert_eq!(source.next().await, Some(second));
+        assert_eq!(source.next().await.map(|event| event.raw), Some(first));
+        assert_eq!(source.next().await.map(|event| event.raw), Some(second));
         assert_eq!(source.next().await, None);
     });
 }
@@ -291,16 +291,16 @@ fn mock_source_replays_jsonl_events() {
 struct DelayedOnce(Option<RawEvent>);
 
 impl EventSource for DelayedOnce {
-    async fn next(&mut self) -> Option<RawEvent> {
+    async fn next(&mut self) -> Option<grabe_daemon::SourcedEvent> {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        self.0.take()
+        self.0.take().map(Into::into)
     }
 }
 
 struct DelayedEnd(tokio::time::Instant);
 
 impl EventSource for DelayedEnd {
-    async fn next(&mut self) -> Option<RawEvent> {
+    async fn next(&mut self) -> Option<grabe_daemon::SourcedEvent> {
         tokio::time::sleep_until(self.0).await;
         None
     }

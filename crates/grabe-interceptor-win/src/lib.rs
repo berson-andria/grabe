@@ -1,7 +1,10 @@
 mod scope;
 
 #[cfg(target_os = "windows")]
-pub use etw::{EtwMonitor, MonitorConfig, MonitorError, MonitorStats, MonitorStatsHandle};
+pub use etw::{
+    EtwMonitor, EventTiming, MonitorConfig, MonitorError, MonitorStats, MonitorStatsHandle,
+    TimedEvent,
+};
 #[cfg(target_os = "windows")]
 mod etw;
 

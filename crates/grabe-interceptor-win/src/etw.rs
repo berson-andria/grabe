@@ -150,7 +150,7 @@ pub enum MonitorError {
 
 /// A live ETW monitor. Errors are delivered independently of the event stream.
 pub struct EtwMonitor {
-    pub events: Receiver<RawEvent>,
+    pub events: Receiver<TimedEvent>,
     pub errors: UnboundedReceiver<MonitorError>,
     session_handle: u64,
     shutdown: Arc<AtomicBool>,
@@ -161,6 +161,19 @@ pub struct EtwMonitor {
     scope: Arc<Mutex<ProcessScope>>,
 }
 
+#[derive(Debug, Clone)]
+pub struct TimedEvent {
+    pub event: RawEvent,
+    pub timing: EventTiming,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EventTiming {
+    pub event_time_ns: u64,
+    pub callback_time_ns: u64,
+    pub handoff_time_ns: u64,
+}
+
 /// Counts accumulated by a live monitor.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MonitorStats {
@@ -169,6 +182,8 @@ pub struct MonitorStats {
     pub event_ids: Vec<(u16, u64)>,
     pub events_ignored: u64,
     pub cmdline_unavailable: u64,
+    pub cmdline_over_50ms: u64,
+    pub cmdline_median_ms: u64,
     pub events_lost: u64,
     pub path_unmapped: u64,
     pub roots_skipped: u64,
@@ -182,6 +197,8 @@ struct MonitorStatsCounters {
     events_seen: AtomicU64,
     process_start_events: AtomicU64,
     cmdline_unavailable: AtomicU64,
+    cmdline_over_50ms: AtomicU64,
+    cmdline_histogram: Mutex<CmdlineHistogram>,
     events_lost: AtomicU64,
     path_unmapped: AtomicU64,
     roots_skipped: AtomicU64,
@@ -191,6 +208,13 @@ struct MonitorStatsCounters {
     locally_dropped: AtomicU64,
     event_ids: Mutex<HashMap<u16, u64>>,
     events_ignored: AtomicU64,
+}
+
+struct CmdlineHistogram([u64; 64]);
+impl Default for CmdlineHistogram {
+    fn default() -> Self {
+        Self([0; 64])
+    }
 }
 
 impl MonitorStatsCounters {
@@ -228,6 +252,27 @@ impl MonitorStatsCounters {
             },
             events_ignored: self.events_ignored.load(Ordering::Relaxed),
             cmdline_unavailable: self.cmdline_unavailable.load(Ordering::Relaxed),
+            cmdline_over_50ms: self.cmdline_over_50ms.load(Ordering::Relaxed),
+            cmdline_median_ms: {
+                let bins = self
+                    .cmdline_histogram
+                    .lock()
+                    .map(|bins| bins.0)
+                    .unwrap_or([0; 64]);
+                let total: u64 = bins.iter().sum();
+                let mut seen = 0;
+                bins.iter()
+                    .enumerate()
+                    .find_map(|(i, count)| {
+                        seen += *count;
+                        (seen >= total.div_ceil(2) && total > 0).then_some(if i == 0 {
+                            0
+                        } else {
+                            1u64 << (i - 1)
+                        })
+                    })
+                    .unwrap_or(0)
+            },
             events_lost: self.events_lost.load(Ordering::Relaxed),
             path_unmapped: self.path_unmapped.load(Ordering::Relaxed),
             roots_skipped: self.roots_skipped.load(Ordering::Relaxed),
@@ -315,12 +360,13 @@ struct CapturedStart {
     image_path: Vec<u16>,
     session_id: u32,
     timestamp_ns: u64,
+    callback_time_ns: u64,
     creation_time: u64,
 }
 
 struct CallbackState {
     runtime: Handle,
-    event_sender: Sender<RawEvent>,
+    event_sender: Sender<TimedEvent>,
     errors: UnboundedSender<MonitorError>,
     scope: Arc<Mutex<ProcessScope>>,
     stats: Arc<MonitorStatsCounters>,
@@ -706,7 +752,7 @@ fn supervise_session(
     trace_finished: Arc<AtomicBool>,
     fatal_reported: Arc<AtomicBool>,
     stats: Arc<MonitorStatsCounters>,
-    events: Sender<RawEvent>,
+    events: Sender<TimedEvent>,
     errors: UnboundedSender<MonitorError>,
 ) {
     let mut last_reported_lost = 0u64;
@@ -765,13 +811,15 @@ fn supervise_session(
         // ETW query values are cumulative; publish their increase as an interval delta.
         if total_lost > last_reported_lost {
             let delta = total_lost - last_reported_lost;
-            match events.try_send(RawEvent::new(
-                0,
-                0,
-                0,
-                current_timestamp_ns(),
-                EventKind::EventLoss { count: delta },
-            )) {
+            let now = current_timestamp_ns();
+            match events.try_send(TimedEvent {
+                event: RawEvent::new(0, 0, 0, now, EventKind::EventLoss { count: delta }),
+                timing: EventTiming {
+                    event_time_ns: now,
+                    callback_time_ns: now,
+                    handoff_time_ns: now,
+                },
+            }) {
                 Ok(()) => {
                     last_reported_lost = total_lost;
                     stats.events_lost.fetch_add(delta, Ordering::Relaxed);
@@ -784,13 +832,15 @@ fn supervise_session(
                 }
             }
         }
-        match events.try_send(RawEvent::new(
-            0,
-            0,
-            0,
-            current_timestamp_ns(),
-            EventKind::HookHeartbeat,
-        )) {
+        let now = current_timestamp_ns();
+        match events.try_send(TimedEvent {
+            event: RawEvent::new(0, 0, 0, now, EventKind::HookHeartbeat),
+            timing: EventTiming {
+                event_time_ns: now,
+                callback_time_ns: now,
+                handoff_time_ns: now,
+            },
+        }) {
             Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
             Err(mpsc::error::TrySendError::Closed(_)) => {
                 report_fatal(&errors, &fatal_reported, MonitorError::EventReceiverClosed);
@@ -946,6 +996,7 @@ fn process_start_event(record: &EVENT_RECORD, state: &CallbackState) {
             let _permit: OwnedSemaphorePermit = permit;
             lookup_command_line(pid, creation_time)
         });
+        let lookup_started = Instant::now();
         let looked_up_command_line =
             match tokio::time::timeout(COMMAND_LINE_LOOKUP_TIMEOUT, lookup).await {
                 Ok(Ok(value)) => value,
@@ -958,6 +1009,21 @@ fn process_start_event(record: &EVENT_RECORD, state: &CallbackState) {
                     None
                 }
             };
+        let lookup_ms = lookup_started
+            .elapsed()
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64;
+        if lookup_ms > 50 {
+            stats.cmdline_over_50ms.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Ok(mut bins) = stats.cmdline_histogram.lock() {
+            let bucket = if lookup_ms == 0 {
+                0
+            } else {
+                (64 - lookup_ms.leading_zeros() as usize).min(63)
+            };
+            bins.0[bucket] = bins.0[bucket].saturating_add(1);
+        }
         if looked_up_command_line.is_none() {
             stats.cmdline_unavailable.fetch_add(1, Ordering::Relaxed);
             tracing::debug!("process command line is unavailable");
@@ -979,8 +1045,16 @@ fn process_start_event(record: &EVENT_RECORD, state: &CallbackState) {
             session_id: u64::from(captured.session_id),
             timestamp_ns: captured.timestamp_ns,
         };
+        let handoff_time_ns = current_timestamp_ns();
         if event_sender
-            .send(normalize_process_start(&fields))
+            .send(TimedEvent {
+                event: normalize_process_start(&fields),
+                timing: EventTiming {
+                    event_time_ns: captured.timestamp_ns,
+                    callback_time_ns: captured.callback_time_ns,
+                    handoff_time_ns,
+                },
+            })
             .await
             .is_err()
             && errors.send(MonitorError::EventReceiverClosed).is_err()
@@ -1030,6 +1104,7 @@ fn read_process_start(record: &EVENT_RECORD) -> Result<CapturedStart, MonitorErr
         image_path,
         session_id,
         timestamp_ns: filetime_to_unix_ns(record.EventHeader.TimeStamp),
+        callback_time_ns: current_timestamp_ns(),
         creation_time,
     })
 }

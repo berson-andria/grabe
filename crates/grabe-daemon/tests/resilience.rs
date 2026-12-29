@@ -133,9 +133,9 @@ impl LogSink for RealLoggerSink {
 struct DelayedEvents(VecDeque<RawEvent>);
 
 impl EventSource for DelayedEvents {
-    async fn next(&mut self) -> Option<RawEvent> {
+    async fn next(&mut self) -> Option<grabe_daemon::SourcedEvent> {
         tokio::time::sleep(Duration::from_millis(10)).await;
-        self.0.pop_front()
+        self.0.pop_front().map(Into::into)
     }
 }
 
@@ -145,11 +145,11 @@ struct CountingDelayedEvents {
 }
 
 impl EventSource for CountingDelayedEvents {
-    async fn next(&mut self) -> Option<RawEvent> {
+    async fn next(&mut self) -> Option<grabe_daemon::SourcedEvent> {
         tokio::time::sleep(Duration::from_millis(10)).await;
         let event = self.events.pop_front()?;
         self.delivered.fetch_add(1, Ordering::SeqCst);
-        Some(event)
+        Some(event.into())
     }
 }
 
@@ -159,11 +159,11 @@ struct HeartbeatSource {
 }
 
 impl EventSource for HeartbeatSource {
-    async fn next(&mut self) -> Option<RawEvent> {
+    async fn next(&mut self) -> Option<grabe_daemon::SourcedEvent> {
         let (deadline, event) = self.plan.front()?.clone();
         tokio::time::sleep_until(deadline).await;
         self.plan.pop_front();
-        event
+        event.map(Into::into)
     }
     fn expects_heartbeat(&self) -> bool {
         self.expects
