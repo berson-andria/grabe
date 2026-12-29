@@ -5,6 +5,7 @@ Tray app + alert window (Tauri 2, vanilla JS). Run from the workspace root:
 ```
 cargo run -p grabe-ui -- --demo                 # fake alerts, no daemon needed
 cargo run -p grabe-ui -- --log-dir <dir>        # tail real audit logs
+cargo run -p grabe-ui -- --webview-data-dir <dir> # choose WebView2 profile location
 ```
 
 The window shows the JSONL audit stream, inferred log age, event loss counters,
@@ -19,6 +20,23 @@ Windows builds and runs require the Microsoft Edge WebView2 Runtime. Windows 10
 and 11 commonly include it; install the [Evergreen WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) if it is
 missing. Rust compilation can succeed without a usable runtime, but the app
 cannot create its webview until WebView2 is installed.
+
+## WebView2 data directory and startup troubleshooting
+
+By default grabe-ui stores its WebView2 profile in
+`%LOCALAPPDATA%\grabe-ui\WebView2`. Set `WEBVIEW2_USER_DATA_FOLDER` to override
+the directory, or pass `--webview-data-dir <path>`; the command-line option has
+precedence over the environment variable. The app checks that it can create and
+write to the selected directory before starting and reports a clear error if it
+cannot.
+
+WebView2 error `0x800700AA` means the resource is in use. Common causes are a
+stale grabe-ui/WebView2 instance still holding the profile, running grabe-ui
+elevated while the WebView2 profile belongs to the normal user, or another
+process locking that profile. Close stale grabe-ui processes, run the UI as a
+normal user, and give grabe-ui its own writable profile directory using the
+default above or either override. Startup tracing is written to stderr and
+includes the failing stage and HRESULT when available.
 
 ## Data flow
 

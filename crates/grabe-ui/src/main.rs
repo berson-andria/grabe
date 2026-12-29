@@ -5,6 +5,7 @@ mod alert;
 mod commands;
 
 use alert::{Alert, LogTailer, Status, demo_alerts, resolve_log_dir, status_from, status_text};
+use anyhow::{Context, Result, anyhow};
 use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -17,6 +18,7 @@ use tauri::{
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
 use tauri_plugin_notification::NotificationExt;
+use tracing::{error, info, warn};
 
 const TRAY_ID: &str = "grabe";
 const WINDOW: &str = "alerts";
@@ -196,14 +198,19 @@ async fn always_allow(app: AppHandle, key: u64) -> Result<(), String> {
 
 // ── setup ───────────────────────────────────────────────────────────────────
 
-fn build_window(app: &AppHandle) -> tauri::Result<()> {
+fn build_window(app: &AppHandle, webview_data_dir: &std::path::Path) -> Result<()> {
+    info!(path = %webview_data_dir.display(), "creating WebView2 environment with data directory");
     let win = WebviewWindowBuilder::new(app, WINDOW, WebviewUrl::App("index.html".into()))
         .title("grabe — alerts")
         .inner_size(560.0, 520.0)
         .min_inner_size(420.0, 320.0)
         .visible(false)
         .always_on_top(true)
-        .build()?;
+        .data_directory(webview_data_dir.to_path_buf())
+        .build()
+        .map_err(|e| log_hresult("WebView2 environment/window creation", e))
+        .context("failed to create grabe-ui alert window")?;
+    info!("grabe-ui alert window created");
     let w = win.clone();
     // Closing the window only hides it; the app lives in the tray.
     win.on_window_event(move |ev| {
@@ -215,7 +222,7 @@ fn build_window(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
-fn build_tray(app: &AppHandle) -> tauri::Result<()> {
+fn build_tray(app: &AppHandle) -> Result<()> {
     let show = MenuItem::with_id(app, "show", "Show alerts", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit grabe-ui", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&show, &quit])?;
@@ -271,19 +278,145 @@ fn spawn_demo(app: AppHandle) {
     });
 }
 
+fn log_hresult(stage: &str, error: tauri::Error) -> anyhow::Error {
+    let code = std::error::Error::source(&error)
+        .and_then(|source| source.downcast_ref::<std::io::Error>())
+        .and_then(std::io::Error::raw_os_error)
+        .map(|code| code as u32);
+    match code {
+        Some(code) => {
+            error!(stage, hresult = format_args!("0x{code:08X}"), error = %error, "startup failure")
+        }
+        None => error!(stage, error = %error, "startup failure"),
+    }
+    anyhow!("{error}")
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Options {
+    demo: bool,
+    log_dir: Option<PathBuf>,
+    webview_data_dir: Option<PathBuf>,
+}
+
+fn parse_options(args: &[String]) -> Result<Options> {
+    let mut options = Options {
+        demo: false,
+        log_dir: None,
+        webview_data_dir: None,
+    };
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--demo" => options.demo = true,
+            "--log-dir" | "--webview-data-dir" => {
+                let flag = args[index].as_str();
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| anyhow!("{flag} requires a path"))?;
+                if value.starts_with("--") {
+                    return Err(anyhow!("{flag} requires a path"));
+                }
+                if flag == "--log-dir" {
+                    options.log_dir = Some(PathBuf::from(value));
+                } else {
+                    options.webview_data_dir = Some(PathBuf::from(value));
+                }
+                index += 1;
+            }
+            other => return Err(anyhow!("unknown argument: {other}")),
+        }
+        index += 1;
+    }
+    Ok(options)
+}
+
+fn choose_webview_dir(
+    args: &[String],
+    env_value: Option<std::ffi::OsString>,
+    local_app_data: Option<PathBuf>,
+) -> Result<PathBuf> {
+    let options = parse_options(args)?;
+    let path = options
+        .webview_data_dir
+        .or_else(|| env_value.filter(|v| !v.is_empty()).map(PathBuf::from))
+        .or_else(|| local_app_data.map(|p| p.join("grabe-ui").join("WebView2")))
+        .ok_or_else(|| {
+            anyhow!("LOCALAPPDATA is not set and no WebView data directory was provided")
+        })?;
+    ensure_writable_directory(&path)?;
+    Ok(path)
+}
+
+fn ensure_writable_directory(path: &std::path::Path) -> Result<()> {
+    std::fs::create_dir_all(path)
+        .with_context(|| format!("WebView2 data directory {} is not writable", path.display()))?;
+    let probe = path.join(format!(".grabe-write-test-{}", std::process::id()));
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .with_context(|| format!("WebView2 data directory {} is not writable", path.display()))?;
+    std::fs::remove_file(&probe)
+        .with_context(|| format!("could not remove write probe in {}", path.display()))?;
+    Ok(())
+}
+
+fn is_elevated_check(check: impl FnOnce() -> bool) -> bool {
+    check()
+}
+
+fn elevation_warning(check: impl FnOnce() -> bool) {
+    if is_elevated_check(check) {
+        warn!(
+            "grabe-ui is running elevated; run the UI as a normal user. A different profile can cause WebView2 error 0x800700AA."
+        );
+    }
+}
+
+#[cfg(windows)]
+fn is_elevated() -> bool {
+    unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() != 0 }
+}
+#[cfg(not(windows))]
+fn is_elevated() -> bool {
+    false
+}
+
 fn main() {
-    // Usage: grabe-ui [--demo] [--log-dir <dir>]
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+    elevation_warning(is_elevated);
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let demo = args.iter().any(|a| a == "--demo");
-    let log_dir = args
-        .iter()
-        .position(|a| a == "--log-dir")
-        .and_then(|i| args.get(i + 1))
-        .map(PathBuf::from)
-        .unwrap_or_else(resolve_log_dir);
+    let options = match parse_options(&args) {
+        Ok(options) => options,
+        Err(error) => {
+            error!(error = %error, "invalid command line");
+            return;
+        }
+    };
+    let webview_data_dir = match choose_webview_dir(
+        &args,
+        std::env::var_os("WEBVIEW2_USER_DATA_FOLDER"),
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
+    ) {
+        Ok(path) => path,
+        Err(error) => {
+            error!(error = %error, "unable to prepare WebView2 data directory");
+            return;
+        }
+    };
+    info!(path = %webview_data_dir.display(), "using WebView2 data directory");
+    let demo = options.demo;
+    let log_dir = options.log_dir.unwrap_or_else(resolve_log_dir);
     let data_dir = log_dir.parent().unwrap_or(&log_dir).to_path_buf();
 
-    tauri::Builder::default()
+    let result = tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
         .manage(Shared {
             inner: Mutex::new(Inner {
@@ -305,8 +438,8 @@ fn main() {
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
-            build_window(&handle)?;
-            build_tray(&handle)?;
+            build_window(&handle, &webview_data_dir).context("Tauri setup: alert window")?;
+            build_tray(&handle).context("Tauri setup: tray icon")?;
             publish(&handle);
             if demo {
                 spawn_demo(handle);
@@ -316,13 +449,51 @@ fn main() {
             Ok(())
         })
         .build(tauri::generate_context!())
-        .expect("failed to build grabe-ui")
-        .run(|_app, event| {
-            // Tray app: keep running when the last window closes.
-            if let RunEvent::ExitRequested { api, code, .. } = event
-                && code.is_none()
-            {
-                api.prevent_exit();
-            }
+        .map_err(|e| log_hresult("Tauri builder", e))
+        .context("failed to build grabe-ui Tauri application")
+        .map(|app| {
+            app.run(|_app, event| {
+                if let RunEvent::ExitRequested { api, code, .. } = event
+                    && code.is_none()
+                {
+                    api.prevent_exit();
+                }
+            });
         });
+    if let Err(error) = result {
+        error!(error = %error, "grabe-ui startup/runtime failed");
+    }
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+
+    #[test]
+    fn webview_path_precedence_is_cli_then_environment_then_default() {
+        let args = vec!["--webview-data-dir".into(), "cli-path".into()];
+        assert_eq!(
+            choose_webview_dir(&args, Some("env-path".into()), Some("local".into())).unwrap(),
+            PathBuf::from("cli-path")
+        );
+        assert_eq!(
+            choose_webview_dir(&[], Some("env-path".into()), Some("local".into())).unwrap(),
+            PathBuf::from("env-path")
+        );
+        assert_eq!(
+            choose_webview_dir(&[], None, Some("local".into())).unwrap(),
+            PathBuf::from("local/grabe-ui/WebView2")
+        );
+    }
+
+    #[test]
+    fn elevation_warning_check_is_injectable() {
+        assert!(!is_elevated_check(|| false));
+        assert!(is_elevated_check(|| true));
+    }
+
+    #[test]
+    fn missing_option_value_is_an_error() {
+        assert!(parse_options(&["--webview-data-dir".into()]).is_err());
+    }
 }
