@@ -135,23 +135,23 @@ pub fn has_records(data_dir: &Path) -> bool {
 fn cli_arguments(action: &str, id: &str, data_dir: &Path) -> Result<Vec<String>, String> {
     match action {
         "verify" => Ok(vec![
-            "--data-dir".into(),
-            data_dir.display().to_string(),
             "log".into(),
             "verify".into(),
+            "--data-dir".into(),
+            data_dir.display().to_string(),
         ]),
         "suppress" => {
             let numeric_id = id
                 .parse::<u64>()
                 .map_err(|_| "id must be numeric".to_string())?;
             Ok(vec![
-                "--data-dir".into(),
-                data_dir.display().to_string(),
                 "allow".into(),
                 numeric_id.to_string(),
                 "--days".into(),
                 "30".into(),
                 "--yes".into(),
+                "--data-dir".into(),
+                data_dir.display().to_string(),
             ])
         }
         "remove-suppression" => {
@@ -163,18 +163,18 @@ fn cli_arguments(action: &str, id: &str, data_dir: &Path) -> Result<Vec<String>,
                 return Err("suppression id contains unsupported characters".into());
             }
             Ok(vec![
-                "--data-dir".into(),
-                data_dir.display().to_string(),
                 "suppressions".into(),
                 "remove".into(),
                 id.to_string(),
+                "--data-dir".into(),
+                data_dir.display().to_string(),
             ])
         }
         "list-suppressions" => Ok(vec![
-            "--data-dir".into(),
-            data_dir.display().to_string(),
             "suppressions".into(),
             "list".into(),
+            "--data-dir".into(),
+            data_dir.display().to_string(),
         ]),
         _ => Err("unknown CLI action".into()),
     }
@@ -260,11 +260,15 @@ mod tests {
     fn cli_arguments_are_closed_and_numeric() {
         assert_eq!(
             cli_arguments("verify", "1", Path::new("data")).unwrap(),
-            ["--data-dir", "data", "log", "verify"]
+            ["log", "verify", "--data-dir", "data"]
         );
         assert!(cli_arguments("suppress", "abc", Path::new("data")).is_err());
         assert!(cli_arguments("remove-suppression", "1;whoami", Path::new("data")).is_err());
         assert!(cli_arguments("remove-suppression", "U-EXAMPLE", Path::new("data")).is_ok());
+        assert_eq!(
+            cli_arguments("list-suppressions", "0", Path::new("data")).unwrap(),
+            ["suppressions", "list", "--data-dir", "data"]
+        );
         assert!(cli_arguments("unknown", "1", Path::new("data")).is_err());
     }
 

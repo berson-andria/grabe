@@ -39,7 +39,6 @@ struct Shared {
     demo: bool,
     data_dir: PathBuf,
     data_dir_source: &'static str,
-    tray_only: bool,
 }
 struct WebviewDir(PathBuf);
 
@@ -111,8 +110,7 @@ fn show_window(app: &AppHandle) {
 
         if app.get_webview_window(WINDOW).is_none() {
             let dir = app.state::<WebviewDir>();
-            let tray_only = app.state::<Shared>().tray_only;
-            if let Err(e) = build_window(&app, &dir.0, false, tray_only) {
+            if let Err(e) = build_window(&app, &dir.0, false) {
                 error!(error = format_args!("{e:#}"), "could not open alert window");
                 return;
             }
@@ -261,12 +259,7 @@ async fn always_allow(app: AppHandle, key: u64) -> Result<(), String> {
 
 // ── setup ───────────────────────────────────────────────────────────────────
 
-fn build_window(
-    app: &AppHandle,
-    webview_data_dir: &std::path::Path,
-    visible: bool,
-    tray_only: bool,
-) -> Result<()> {
+fn build_window(app: &AppHandle, webview_data_dir: &std::path::Path, visible: bool) -> Result<()> {
     info!(path = %webview_data_dir.display(), "creating WebView2 environment with data directory");
     let win = WebviewWindowBuilder::new(app, WINDOW, WebviewUrl::App("index.html".into()))
         .title("grabe — alerts")
@@ -274,7 +267,6 @@ fn build_window(
         .min_inner_size(420.0, 320.0)
         .center()
         .visible(visible)
-        .always_on_top(true)
         .data_directory(webview_data_dir.to_path_buf())
         .build()
         .map_err(|e| log_hresult("WebView2 environment/window creation", e))
@@ -284,15 +276,10 @@ fn build_window(
     }
     info!("grabe-ui alert window created");
     let w = win.clone();
-    let app = app.clone();
     win.on_window_event(move |ev| {
         if let WindowEvent::CloseRequested { api, .. } = ev {
-            if tray_only {
-                api.prevent_close();
-                let _ = w.hide();
-            } else {
-                app.exit(0);
-            }
+            api.prevent_close();
+            let _ = w.hide();
         }
     });
     Ok(())
@@ -538,7 +525,6 @@ fn main() {
             }),
             next_key: AtomicU64::new(1),
             demo,
-            tray_only: options.tray_only,
             data_dir,
             data_dir_source,
         })
@@ -560,7 +546,6 @@ fn main() {
                 &handle,
                 &handle.state::<WebviewDir>().0,
                 startup_visible(options.tray_only),
-                options.tray_only,
             )
             .context("Tauri setup: dashboard window")?;
             publish(&handle);
