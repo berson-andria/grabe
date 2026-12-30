@@ -1,33 +1,104 @@
 <!doctype html>
 <html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="color-scheme" content="light dark">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>grabe — observe and contain</title>
-  <link rel="stylesheet" href="style.css">
-</head>
-<body>
-  <header class="masthead"><div><p class="eyebrow">LOCAL SECURITY OBSERVER</p><h1>grabe</h1></div><span id="status" class="pill">No data loaded</span></header>
-  <section class="strip" aria-label="Log status">
-    <label class="path">Data directory<input id="data-dir" aria-label="Data directory" spellcheck="false"></label>
-    <div class="metric"><span>Last record</span><strong id="age">—</strong><small>inferred from log</small></div>
-    <div class="metric"><span>EventLoss total</span><strong id="loss">—</strong></div>
-    <div class="metric"><span>Heartbeat lost</span><strong id="heartbeat">—</strong></div>
-    <div class="metric"><span>Restarts</span><strong id="restarts">—</strong></div>
-    <button id="verify">Verify log</button>
-  </section>
-  <p id="verify-result" class="notice" role="status">Verification has not run.</p>
-  <main>
-    <section><div class="section-head"><div><p class="eyebrow">LIVE AUDIT</p><h2>Alert feed</h2></div><span id="feed-count" class="muted">Waiting for records</span></div><div id="feed"></div><p id="empty" class="empty">No alert records in this log.</p></section>
-    <aside>
-      <section class="panel"><div class="section-head"><div><p class="eyebrow">EVENT CONTEXT</p><h2>Detail</h2></div><button id="close-detail" class="quiet">Close</button></div><div id="detail" class="muted">Select an alert to inspect its full event fields and nearby process tree.</div></section>
-      <section class="panel"><div class="section-head"><div><p class="eyebrow">RESPONSE JOURNAL</p><h2>Containment</h2></div></div><div id="containment"></div><p id="latency" class="muted">Median — · maximum —</p></section>
-      <section class="panel"><div class="section-head"><div><p class="eyebrow">POLICY</p><h2>Suppressions</h2></div><button id="refresh-suppressions" class="quiet">Refresh</button></div><div class="suppress-form"><input id="suppress-id" inputmode="numeric" placeholder="Event ID" aria-label="Event ID"><button id="suppress">Suppress 30 days</button></div><p id="suppression-message" class="notice"></p><div id="suppressions"></div></section>
-      <section class="panel demo-panel"><div class="section-head"><div><p class="eyebrow">PRESENTATION</p><h2>Demo replay</h2></div></div><label>Recorded data directory<input id="demo-dir" spellcheck="false" placeholder="Path containing logs/"></label><div class="controls"><button id="load-demo">Load demo</button><label>Speed<select id="speed"><option value="1">1×</option><option value="5">5×</option><option value="20">20×</option></select></label><button id="pause-demo" disabled>Pause</button></div><p id="demo-state" class="muted">Replay is not loaded.</p></section>
-    </aside>
-  </main>
-  <footer>Windows only, observe-and-contain, v0.1 <span>Known limit: short-lived processes lose their command line.</span></footer>
-  <script src="app.js"></script>
-</body>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>grabe — observe and contain</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <header class="masthead">
+      <div>
+        <p class="eyebrow">LOCAL SECURITY OBSERVER</p>
+        <h1>grabe</h1>
+      </div>
+      <span id="status" class="pill">No data loaded</span>
+    </header>
+    <section class="strip" aria-label="Log status">
+      <label class="path">Data directory<input id="data-dir" aria-label="Data directory" spellcheck="false" /></label>
+      <div class="metric"><span>Last record</span><strong id="age">—</strong><small>inferred from log</small></div>
+      <div class="metric"><span>EventLoss total</span><strong id="loss">—</strong></div>
+      <div class="metric"><span>Heartbeat lost</span><strong id="heartbeat">—</strong></div>
+      <div class="metric"><span>Restarts</span><strong id="restarts">—</strong></div>
+      <button id="verify">Verify log</button>
+    </section>
+    <p id="verify-result" class="notice" role="status">Verification has not run.</p>
+    <main>
+      <section>
+        <div class="section-head">
+          <div>
+            <p class="eyebrow">LIVE AUDIT</p>
+            <h2>Alert feed</h2>
+          </div>
+          <span id="feed-count" class="muted">Waiting for records</span>
+        </div>
+        <div id="feed"></div>
+        <p id="empty" class="empty">No alert records in this log.</p>
+      </section>
+      <aside>
+        <section class="panel">
+          <div class="section-head">
+            <div>
+              <p class="eyebrow">EVENT CONTEXT</p>
+              <h2>Detail</h2>
+            </div>
+            <button id="close-detail" class="quiet">Close</button>
+          </div>
+          <div id="detail" class="muted">Select an alert to inspect its full event fields and nearby process tree.</div>
+        </section>
+        <section class="panel">
+          <div class="section-head">
+            <div>
+              <p class="eyebrow">RESPONSE JOURNAL</p>
+              <h2>Containment</h2>
+            </div>
+          </div>
+          <div id="containment"></div>
+          <p id="latency" class="muted">Median — · maximum —</p>
+        </section>
+        <section class="panel">
+          <div class="section-head">
+            <div>
+              <p class="eyebrow">POLICY</p>
+              <h2>Suppressions</h2>
+            </div>
+            <button id="refresh-suppressions" class="quiet">Refresh</button>
+          </div>
+          <div class="suppress-form">
+            <input id="suppress-id" inputmode="numeric" placeholder="Event ID" aria-label="Event ID" /><button
+              id="suppress"
+            >
+              Suppress 30 days
+            </button>
+          </div>
+          <p id="suppression-message" class="notice"></p>
+          <div id="suppressions"></div>
+        </section>
+        <section class="panel demo-panel">
+          <div class="section-head">
+            <div>
+              <p class="eyebrow">PRESENTATION</p>
+              <h2>Demo replay</h2>
+            </div>
+          </div>
+          <label
+            >Recorded data directory<input id="demo-dir" spellcheck="false" placeholder="Path containing logs/"
+          /></label>
+          <div class="controls">
+            <button id="load-demo">Load demo</button
+            ><label
+              >Speed<select id="speed">
+                <option value="1">1×</option>
+                <option value="5">5×</option>
+                <option value="20">20×</option>
+              </select></label
+            ><button id="pause-demo" disabled>Pause</button>
+          </div>
+          <p id="demo-state" class="muted">Replay is not loaded.</p>
+        </section>
+      </aside>
+    </main>
+    <script src="app.js"></script>
+  </body>
 </html>

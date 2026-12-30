@@ -39,7 +39,7 @@ struct Shared {
     demo: bool,
     data_dir: PathBuf,
 }
-
+struct WebviewDir(PathBuf);
 impl Shared {
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
@@ -89,11 +89,26 @@ fn publish(app: &AppHandle) {
 }
 
 fn show_window(app: &AppHandle) {
-    if let Some(w) = app.get_webview_window(WINDOW) {
-        let _ = w.show();
-        let _ = w.unminimize();
-        let _ = w.set_focus();
-    }
+    let app = app.clone();
+    // Building a window inside a tray or menu handler can deadlock on Windows.
+    std::thread::spawn(move || {
+        // Stops an alert and a tray click from creating it at the same time.
+        static CREATING: Mutex<()> = Mutex::new(());
+        let _guard = CREATING.lock().unwrap_or_else(|e| e.into_inner());
+
+        if app.get_webview_window(WINDOW).is_none() {
+            let dir = app.state::<WebviewDir>();
+            if let Err(e) = build_window(&app, &dir.0) {
+                error!(error = format_args!("{e:#}"), "could not open alert window");
+                return;
+            }
+        }
+        if let Some(w) = app.get_webview_window(WINDOW) {
+            let _ = w.show();
+            let _ = w.unminimize();
+            let _ = w.set_focus();
+        }
+    });
 }
 
 fn notify(app: &AppHandle, severe: &[Alert]) {
@@ -141,7 +156,6 @@ fn ingest(app: &AppHandle, new: Vec<Alert>, source_ok: Option<bool>) {
     publish(app);
     if !severe.is_empty() {
         notify(app, &severe);
-        show_window(app);
     }
 }
 
@@ -438,9 +452,15 @@ fn main() {
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
-            build_window(&handle, &webview_data_dir).context("Tauri setup: alert window")?;
+            app.manage(WebviewDir(webview_data_dir));
             build_tray(&handle).context("Tauri setup: tray icon")?;
             publish(&handle);
+            let click_handle = handle.clone();
+            app.notification().on_action(move |action| {
+                if action.action_id() == "tap" {
+                    show_window(&click_handle);
+                }
+            })?;
             if demo {
                 spawn_demo(handle);
             } else {
