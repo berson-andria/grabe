@@ -134,28 +134,6 @@ pub fn parse_line(line: &str) -> Result<Option<Alert>, serde_json::Error> {
     Ok(Some(alert_from(&l.event, l.decision, ts)))
 }
 
-/// Where the daemon writes audit logs by default (override with `GRABE_LOG_DIR`
-/// or `--log-dir`). INTEGRATION POINT (grabe-logger): keep in sync with its default.
-pub fn resolve_log_dir() -> PathBuf {
-    match std::env::var_os("GRABE_LOG_DIR") {
-        Some(d) => d.into(),
-        None => default_log_dir(),
-    }
-}
-
-#[cfg(windows)]
-fn default_log_dir() -> PathBuf {
-    let base = std::env::var_os("PROGRAMDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-    base.join("grabe").join("logs")
-}
-
-#[cfg(not(windows))]
-fn default_log_dir() -> PathBuf {
-    PathBuf::from("/var/log/grabe")
-}
-
 fn newest_jsonl(dir: &Path) -> std::io::Result<Option<PathBuf>> {
     let mut best: Option<(SystemTime, PathBuf)> = None;
     for entry in std::fs::read_dir(dir)? {

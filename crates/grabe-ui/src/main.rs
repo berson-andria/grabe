@@ -4,7 +4,7 @@
 mod alert;
 mod commands;
 
-use alert::{Alert, LogTailer, Status, demo_alerts, resolve_log_dir, status_from, status_text};
+use alert::{Alert, LogTailer, Status, demo_alerts, status_from, status_text};
 use anyhow::{Context, Result, anyhow};
 use serde::Serialize;
 use std::path::PathBuf;
@@ -38,6 +38,7 @@ struct Shared {
     next_key: AtomicU64,
     demo: bool,
     data_dir: PathBuf,
+    data_dir_source: &'static str,
     tray_only: bool,
 }
 struct WebviewDir(PathBuf);
@@ -45,6 +46,8 @@ struct WebviewDir(PathBuf);
 #[derive(Serialize)]
 struct StartupStatus {
     data_dir: String,
+    data_dir_source: &'static str,
+    data_dir_exists: bool,
     cli_found: bool,
     has_records: bool,
     no_log_message: &'static str,
@@ -214,6 +217,8 @@ fn get_startup_status(shared: tauri::State<'_, Shared>) -> StartupStatus {
         .map(|path| path.display().to_string());
     StartupStatus {
         data_dir: shared.data_dir.display().to_string(),
+        data_dir_source: shared.data_dir_source,
+        data_dir_exists: shared.data_dir.is_dir(),
         cli_found: commands::cli_found(),
         has_records: commands::has_records(&shared.data_dir),
         no_log_message: "No log yet: start the daemon, or use Load recorded demo.",
@@ -367,6 +372,7 @@ fn log_hresult(stage: &str, error: tauri::Error) -> anyhow::Error {
 struct Options {
     demo: bool,
     tray_only: bool,
+    data_dir: Option<PathBuf>,
     log_dir: Option<PathBuf>,
     webview_data_dir: Option<PathBuf>,
 }
@@ -375,6 +381,7 @@ fn parse_options(args: &[String]) -> Result<Options> {
     let mut options = Options {
         demo: false,
         tray_only: false,
+        data_dir: None,
         log_dir: None,
         webview_data_dir: None,
     };
@@ -383,7 +390,7 @@ fn parse_options(args: &[String]) -> Result<Options> {
         match args[index].as_str() {
             "--demo" => options.demo = true,
             "--tray-only" => options.tray_only = true,
-            "--log-dir" | "--webview-data-dir" => {
+            "--data-dir" | "--log-dir" | "--webview-data-dir" => {
                 let flag = args[index].as_str();
                 let value = args
                     .get(index + 1)
@@ -391,7 +398,9 @@ fn parse_options(args: &[String]) -> Result<Options> {
                 if value.starts_with("--") {
                     return Err(anyhow!("{flag} requires a path"));
                 }
-                if flag == "--log-dir" {
+                if flag == "--data-dir" {
+                    options.data_dir = Some(PathBuf::from(value));
+                } else if flag == "--log-dir" {
                     options.log_dir = Some(PathBuf::from(value));
                 } else {
                     options.webview_data_dir = Some(PathBuf::from(value));
@@ -403,6 +412,21 @@ fn parse_options(args: &[String]) -> Result<Options> {
         index += 1;
     }
     Ok(options)
+}
+
+fn choose_data_dir(
+    args: &[String],
+    env_value: Option<std::ffi::OsString>,
+    default: PathBuf,
+) -> Result<(PathBuf, &'static str)> {
+    let options = parse_options(args)?;
+    if let Some(path) = options.data_dir {
+        return Ok((path, "flag"));
+    }
+    if let Some(path) = env_value.filter(|value| !value.is_empty()) {
+        return Ok((PathBuf::from(path), "environment"));
+    }
+    Ok((default, "default"))
 }
 
 fn startup_visible(tray_only: bool) -> bool {
@@ -491,8 +515,16 @@ fn main() {
     };
     info!(path = %webview_data_dir.display(), "using WebView2 data directory");
     let demo = options.demo;
-    let log_dir = options.log_dir.unwrap_or_else(resolve_log_dir);
-    let data_dir = log_dir.parent().unwrap_or(&log_dir).to_path_buf();
+    let default_data_dir = grabe_daemon::default_data_dir();
+    let (data_dir, data_dir_source) =
+        match choose_data_dir(&args, std::env::var_os("GRABE_DATA_DIR"), default_data_dir) {
+            Ok(selected) => selected,
+            Err(error) => {
+                error!(error = %error, "invalid data directory");
+                return;
+            }
+        };
+    let log_dir = options.log_dir.unwrap_or_else(|| data_dir.join("logs"));
 
     let result = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
@@ -508,6 +540,7 @@ fn main() {
             demo,
             tray_only: options.tray_only,
             data_dir,
+            data_dir_source,
         })
         .invoke_handler(tauri::generate_handler![
             get_state,
@@ -579,6 +612,23 @@ mod startup_tests {
         assert_eq!(
             choose_webview_dir(&[], None, Some("local".into())).unwrap(),
             PathBuf::from("local/grabe-ui/WebView2")
+        );
+    }
+
+    #[test]
+    fn data_dir_precedence_reports_its_source_without_creating_a_missing_path() {
+        let args = vec!["--data-dir".into(), "flag-path".into()];
+        assert_eq!(
+            choose_data_dir(&args, Some("env-path".into()), PathBuf::from("default")).unwrap(),
+            (PathBuf::from("flag-path"), "flag")
+        );
+        assert_eq!(
+            choose_data_dir(&[], Some("env-path".into()), PathBuf::from("default")).unwrap(),
+            (PathBuf::from("env-path"), "environment")
+        );
+        assert_eq!(
+            choose_data_dir(&[], None, PathBuf::from("default")).unwrap(),
+            (PathBuf::from("default"), "default")
         );
     }
 

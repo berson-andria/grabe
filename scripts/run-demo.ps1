@@ -59,7 +59,8 @@ if (-not $recordFound) { throw 'The daemon did not write its first log record wi
 
 $env:GRABE_CLI = $cli
 Write-Host 'Starting the UI as the current normal user...'
-$uiArgumentLine = '--log-dir "' + $logDir.Replace('"', '\"') + '"'
+$uiArgumentLine = '--data-dir "' + $dataDir.Replace('"', '\"') + '"'
+Write-Host ('Exact command: "' + $ui + '" ' + $uiArgumentLine)
 Start-Process -FilePath $ui -ArgumentList $uiArgumentLine -WorkingDirectory $repo
 Write-Host "Demo is running. Data: $dataDir. Containment: $Contain."
 Write-Host 'Next: present the quiet browsing act. For the attack act, run .\scripts\demo-attack.ps1 in another normal PowerShell window.'

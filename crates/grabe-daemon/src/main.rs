@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 #[cfg(not(windows))]
 use grabe_daemon::PendingSource;
 #[cfg(windows)]
@@ -9,6 +9,23 @@ use std::path::PathBuf;
 use std::thread;
 
 const DAEMON_STACK_SIZE: usize = 16 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum LogColor {
+    Auto,
+    Always,
+    Never,
+}
+
+impl LogColor {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Always => "always",
+            Self::Never => "never",
+        }
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(name = "grabe-daemon", version, about = "grabe monitoring daemon")]
@@ -36,6 +53,9 @@ enum Command {
         /// Data directory (default: the platform data directory).
         #[arg(long)]
         data_dir: Option<PathBuf>,
+        /// ANSI log colors: auto, always, or never.
+        #[arg(long, value_enum, default_value_t = LogColor::Auto)]
+        log_color: LogColor,
         /// Replay RawEvent JSONL instead of reading from the real source.
         #[arg(long, value_name = "JSONL")]
         mock_events: Option<PathBuf>,
@@ -54,9 +74,14 @@ enum Command {
 }
 
 fn main() -> Result<()> {
-    init_tracing();
+    let command = Cli::parse().command;
+    let log_color = match &command {
+        Command::Run { log_color, .. } => log_color.as_str(),
+        Command::Init { .. } => "auto",
+    };
+    init_tracing(log_color);
 
-    match Cli::parse().command {
+    match command {
         Command::Init { data_dir } => {
             let data_dir = data_dir.unwrap_or_else(default_data_dir);
             let report = init(&data_dir).context("failed to initialize the data directory")?;
@@ -70,6 +95,7 @@ fn main() -> Result<()> {
             config,
             threats,
             data_dir,
+            log_color: _,
             mock_events,
             debug_forward_all,
             bundle_dir,
@@ -192,14 +218,106 @@ mod tests {
         assert_eq!(record_events, None);
         assert_eq!(contain, "suspend");
     }
+
+    #[test]
+    fn log_color_auto_uses_injected_terminal_environment_and_honors_no_color() {
+        assert!(!choose_log_color("auto", false, false, || false));
+        assert!(choose_log_color("auto", false, true, || false));
+        assert!(choose_log_color("auto", false, false, || true));
+        assert!(!choose_log_color("auto", true, true, || true));
+        assert!(choose_log_color("always", true, false, || false));
+        assert!(!choose_log_color("never", false, true, || true));
+        assert!(!choose_log_color("never", false, false, || panic!(
+            "probe must not run"
+        )));
+    }
+
+    #[test]
+    fn parses_log_color_modes() {
+        let cli = Cli::try_parse_from([
+            "grabe-daemon",
+            "run",
+            "--config",
+            "config.toml",
+            "--threats",
+            "threats",
+            "--log-color",
+            "never",
+        ])
+        .unwrap();
+        let Command::Run { log_color, .. } = cli.command else {
+            panic!("expected run");
+        };
+        assert_eq!(log_color.as_str(), "never");
+        assert!(
+            Cli::try_parse_from([
+                "grabe-daemon",
+                "run",
+                "--config",
+                "config.toml",
+                "--threats",
+                "threats",
+                "--log-color",
+                "sometimes",
+            ])
+            .is_err()
+        );
+    }
 }
 
-fn init_tracing() {
+fn init_tracing(log_color: &str) {
     use tracing_subscriber::{EnvFilter, fmt};
 
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let ansi = choose_log_color(
+        log_color,
+        std::env::var_os("NO_COLOR").is_some(),
+        std::env::var_os("WT_SESSION").is_some(),
+        console_supports_vt,
+    );
     let _ = fmt()
         .with_writer(std::io::stderr)
+        .with_ansi(ansi)
         .with_env_filter(filter)
         .try_init();
+}
+
+fn choose_log_color(
+    mode: &str,
+    no_color: bool,
+    wt_session: bool,
+    console_vt: impl FnOnce() -> bool,
+) -> bool {
+    match mode {
+        "always" => true,
+        "never" => false,
+        _ if no_color => false,
+        _ => wt_session || console_vt(),
+    }
+}
+
+#[cfg(windows)]
+fn console_supports_vt() -> bool {
+    use windows_sys::Win32::System::Console::{
+        ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode, GetStdHandle, STD_ERROR_HANDLE,
+        SetConsoleMode,
+    };
+    let handle = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
+    if handle == 0 || handle == -1 {
+        return false;
+    }
+    let mut mode = 0;
+    if unsafe { GetConsoleMode(handle, &mut mode) } == 0 {
+        return false;
+    }
+    if mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING != 0 {
+        return true;
+    }
+    unsafe { SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0 }
+}
+
+#[cfg(not(windows))]
+fn console_supports_vt() -> bool {
+    use std::io::IsTerminal;
+    std::io::stderr().is_terminal()
 }

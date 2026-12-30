@@ -70,7 +70,8 @@ if (window.__TAURI__?.core) {
     if (status.demo_dir) $("demo-dir").value = status.demo_dir;
     const cli = status.cli_found ? "CLI found" : "CLI not found";
     const logs = status.has_records ? "log directory has records" : status.no_log_message;
-    $("environment-status").textContent = `Data directory: ${status.data_dir} · ${cli} · ${logs}`;
+    const location = status.data_dir_exists ? `Data directory: ${status.data_dir} (from ${status.data_dir_source})` : `Data directory does not exist: ${status.data_dir} (from ${status.data_dir_source}). Start the daemon or choose an existing directory.`;
+    $("environment-status").textContent = `${location} · ${cli} · ${logs}`;
     poll();
   }).catch((error) => { $("environment-status").textContent = String(error); });
   invoke("read_threat_descriptions",{threatsDir:"threats"}).then((d)=>{descriptions=d;}).catch(()=>{});
