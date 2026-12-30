@@ -97,16 +97,23 @@ pub fn read_threat_descriptions(threats_dir: PathBuf) -> Result<BTreeMap<String,
 }
 
 fn resolve_cli() -> Result<PathBuf, String> {
-    if let Some(path) = std::env::var_os("GRABE_CLI") {
-        let path = PathBuf::from(path);
+    resolve_cli_from(
+        std::env::var_os("GRABE_CLI").map(PathBuf::from),
+        std::env::current_exe().ok().as_deref(),
+    )
+}
+
+fn resolve_cli_from(
+    explicit: Option<PathBuf>,
+    executable: Option<&Path>,
+) -> Result<PathBuf, String> {
+    if let Some(path) = explicit {
         if path.is_file() {
             return Ok(path);
         }
         return Err("GRABE_CLI does not point to a file".into());
     }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
+    if let Some(dir) = executable.and_then(Path::parent) {
         for name in ["grabe.exe", "grabe"] {
             let candidate = dir.join(name);
             if candidate.is_file() {
@@ -115,6 +122,14 @@ fn resolve_cli() -> Result<PathBuf, String> {
         }
     }
     Err("grabe CLI not found in GRABE_CLI or beside grabe-ui".into())
+}
+
+pub fn cli_found() -> bool {
+    resolve_cli().is_ok()
+}
+
+pub fn has_records(data_dir: &Path) -> bool {
+    read_log_dir(&data_dir.join("logs"), 0, 1).is_ok_and(|result| !result.records.is_empty())
 }
 
 fn cli_arguments(action: &str, id: &str, data_dir: &Path) -> Result<Vec<String>, String> {
@@ -251,5 +266,24 @@ mod tests {
         assert!(cli_arguments("remove-suppression", "1;whoami", Path::new("data")).is_err());
         assert!(cli_arguments("remove-suppression", "U-EXAMPLE", Path::new("data")).is_ok());
         assert!(cli_arguments("unknown", "1", Path::new("data")).is_err());
+    }
+
+    #[test]
+    fn cli_discovery_prefers_environment_then_executable_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let env_cli = dir.path().join("configured-cli.exe");
+        let adjacent_cli = dir.path().join("grabe.exe");
+        std::fs::write(&env_cli, b"").unwrap();
+        std::fs::write(&adjacent_cli, b"").unwrap();
+        let executable = dir.path().join("grabe-ui.exe");
+        assert_eq!(
+            resolve_cli_from(Some(env_cli.clone()), Some(&executable)).unwrap(),
+            env_cli
+        );
+        assert_eq!(
+            resolve_cli_from(None, Some(&executable)).unwrap(),
+            adjacent_cli
+        );
+        assert!(resolve_cli_from(Some(dir.path().join("missing.exe")), Some(&executable)).is_err());
     }
 }

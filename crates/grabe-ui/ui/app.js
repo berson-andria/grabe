@@ -64,4 +64,16 @@ function startReplay() { clearInterval(demoTimer); const speed=Number($("speed")
 async function loadDemo() { try { const result=await invoke("load_demo",{dir:$("demo-dir").value}); demoMode=true;records.clear();highSeq=0;demoRecords=(result.records||[]).sort((a,b)=>a.seq-b.seq);demoIndex=0;$("demo-state").textContent=`Loaded ${demoRecords.length} records. Playing at ${$("speed").value}×.`;$("pause-demo").disabled=false;paused=false;$("pause-demo").textContent="Pause";startReplay(); } catch(e) { $("demo-state").textContent=String(e); } }
 $("verify").onclick=verify; $("suppress").onclick=suppress; $("refresh-suppressions").onclick=loadSuppressions; $("load-demo").onclick=loadDemo; $("speed").onchange=()=>{if(demoTimer)startReplay();}; $("pause-demo").onclick=()=>{paused=!paused;$("pause-demo").textContent=paused?"Resume":"Pause";}; $("close-detail").onclick=()=>detail.textContent="Select an alert to inspect its full event fields and nearby process tree.";
 $("data-dir").onchange=()=>{if(demoMode){demoMode=false;clearInterval(demoTimer);demoTimer=null;}records.clear();highSeq=0;renderAll();poll();};
-if (window.__TAURI__?.core) { $("data-dir").value="C:\\ProgramData\\grabe"; invoke("read_threat_descriptions",{threatsDir:"threats"}).then((d)=>{descriptions=d;}).catch(()=>{}); loadSuppressions(); poll(); setInterval(poll,1000); }
+if (window.__TAURI__?.core) {
+  invoke("get_startup_status").then((status) => {
+    $("data-dir").value = status.data_dir;
+    if (status.demo_dir) $("demo-dir").value = status.demo_dir;
+    const cli = status.cli_found ? "CLI found" : "CLI not found";
+    const logs = status.has_records ? "log directory has records" : status.no_log_message;
+    $("environment-status").textContent = `Data directory: ${status.data_dir} · ${cli} · ${logs}`;
+    poll();
+  }).catch((error) => { $("environment-status").textContent = String(error); });
+  invoke("read_threat_descriptions",{threatsDir:"threats"}).then((d)=>{descriptions=d;}).catch(()=>{});
+  loadSuppressions();
+  setInterval(poll,1000);
+}

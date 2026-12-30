@@ -1,5 +1,11 @@
 # grabe-ui
 
+grabe-ui opens a centered dashboard window at startup; closing it with X quits
+the app. Use `--tray-only` to start hidden and keep the app in the tray when X
+is clicked. Left-clicking the tray icon toggles the dashboard, and the tray menu
+offers Open dashboard and Quit. `--demo` adds fake alerts for trying the UI
+without a daemon; it does not load recorded log files.
+
 Tray app + alert window (Tauri 2, vanilla JS). Run from the workspace root:
 
 ```

@@ -101,6 +101,7 @@ ndarray     = { version = "0.16" }
 # UI
 tauri                     = { version = "2" }
 tauri-plugin-notification = { version = "2" }
+tauri-plugin-single-instance = { version = "=2.3.5" }
 
 # Internal crates
 grabe-events            = { path = "crates/grabe-events" }

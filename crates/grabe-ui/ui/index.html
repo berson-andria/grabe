@@ -23,6 +23,7 @@
       <div class="metric"><span>Restarts</span><strong id="restarts">—</strong></div>
       <button id="verify">Verify log</button>
     </section>
+    <p id="environment-status" class="notice" role="status">Checking data and CLI status…</p>
     <p id="verify-result" class="notice" role="status">Verification has not run.</p>
     <main>
       <section>
@@ -86,7 +87,7 @@
             >Recorded data directory<input id="demo-dir" spellcheck="false" placeholder="Path containing logs/"
           /></label>
           <div class="controls">
-            <button id="load-demo">Load demo</button
+            <button id="load-demo">Load recorded demo</button
             ><label
               >Speed<select id="speed">
                 <option value="1">1×</option>

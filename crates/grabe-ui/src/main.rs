@@ -38,8 +38,18 @@ struct Shared {
     next_key: AtomicU64,
     demo: bool,
     data_dir: PathBuf,
+    tray_only: bool,
 }
 struct WebviewDir(PathBuf);
+
+#[derive(Serialize)]
+struct StartupStatus {
+    data_dir: String,
+    cli_found: bool,
+    has_records: bool,
+    no_log_message: &'static str,
+    demo_dir: Option<String>,
+}
 impl Shared {
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
@@ -98,7 +108,8 @@ fn show_window(app: &AppHandle) {
 
         if app.get_webview_window(WINDOW).is_none() {
             let dir = app.state::<WebviewDir>();
-            if let Err(e) = build_window(&app, &dir.0) {
+            let tray_only = app.state::<Shared>().tray_only;
+            if let Err(e) = build_window(&app, &dir.0, false, tray_only) {
                 error!(error = format_args!("{e:#}"), "could not open alert window");
                 return;
             }
@@ -107,6 +118,23 @@ fn show_window(app: &AppHandle) {
             let _ = w.show();
             let _ = w.unminimize();
             let _ = w.set_focus();
+        }
+    });
+}
+
+fn toggle_window(app: &AppHandle) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        if let Some(window) = app.get_webview_window(WINDOW) {
+            if window.is_visible().unwrap_or(false) {
+                let _ = window.hide();
+            } else {
+                let _ = window.show();
+                let _ = window.unminimize();
+                let _ = window.set_focus();
+            }
+        } else {
+            show_window(&app);
         }
     });
 }
@@ -177,6 +205,22 @@ fn get_state(shared: tauri::State<'_, Shared>) -> View {
     snapshot(&shared.lock(), shared.demo)
 }
 
+#[tauri::command]
+fn get_startup_status(shared: tauri::State<'_, Shared>) -> StartupStatus {
+    let demo_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("demo-data")))
+        .filter(|path| path.is_dir())
+        .map(|path| path.display().to_string());
+    StartupStatus {
+        data_dir: shared.data_dir.display().to_string(),
+        cli_found: commands::cli_found(),
+        has_records: commands::has_records(&shared.data_dir),
+        no_log_message: "No log yet: start the daemon, or use Load recorded demo.",
+        demo_dir,
+    }
+}
+
 /// "Allow once": acknowledge only; no config change.
 #[tauri::command]
 fn allow_once(app: AppHandle, key: u64) {
@@ -212,33 +256,46 @@ async fn always_allow(app: AppHandle, key: u64) -> Result<(), String> {
 
 // ── setup ───────────────────────────────────────────────────────────────────
 
-fn build_window(app: &AppHandle, webview_data_dir: &std::path::Path) -> Result<()> {
+fn build_window(
+    app: &AppHandle,
+    webview_data_dir: &std::path::Path,
+    visible: bool,
+    tray_only: bool,
+) -> Result<()> {
     info!(path = %webview_data_dir.display(), "creating WebView2 environment with data directory");
     let win = WebviewWindowBuilder::new(app, WINDOW, WebviewUrl::App("index.html".into()))
         .title("grabe — alerts")
         .inner_size(560.0, 520.0)
         .min_inner_size(420.0, 320.0)
-        .visible(false)
+        .center()
+        .visible(visible)
         .always_on_top(true)
         .data_directory(webview_data_dir.to_path_buf())
         .build()
         .map_err(|e| log_hresult("WebView2 environment/window creation", e))
         .context("failed to create grabe-ui alert window")?;
+    if visible {
+        let _ = win.set_focus();
+    }
     info!("grabe-ui alert window created");
     let w = win.clone();
-    // Closing the window only hides it; the app lives in the tray.
+    let app = app.clone();
     win.on_window_event(move |ev| {
         if let WindowEvent::CloseRequested { api, .. } = ev {
-            api.prevent_close();
-            let _ = w.hide();
+            if tray_only {
+                api.prevent_close();
+                let _ = w.hide();
+            } else {
+                app.exit(0);
+            }
         }
     });
     Ok(())
 }
 
 fn build_tray(app: &AppHandle) -> Result<()> {
-    let show = MenuItem::with_id(app, "show", "Show alerts", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", "Quit grabe-ui", true, None::<&str>)?;
+    let show = MenuItem::with_id(app, "show", "Open dashboard", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&show, &quit])?;
     TrayIconBuilder::with_id(TRAY_ID)
         .icon(Image::from_bytes(ICON_GREEN)?)
@@ -257,7 +314,7 @@ fn build_tray(app: &AppHandle) -> Result<()> {
                 ..
             } = event
             {
-                show_window(tray.app_handle());
+                toggle_window(tray.app_handle());
             }
         })
         .build(app)?;
@@ -309,6 +366,7 @@ fn log_hresult(stage: &str, error: tauri::Error) -> anyhow::Error {
 #[derive(Debug, PartialEq, Eq)]
 struct Options {
     demo: bool,
+    tray_only: bool,
     log_dir: Option<PathBuf>,
     webview_data_dir: Option<PathBuf>,
 }
@@ -316,6 +374,7 @@ struct Options {
 fn parse_options(args: &[String]) -> Result<Options> {
     let mut options = Options {
         demo: false,
+        tray_only: false,
         log_dir: None,
         webview_data_dir: None,
     };
@@ -323,6 +382,7 @@ fn parse_options(args: &[String]) -> Result<Options> {
     while index < args.len() {
         match args[index].as_str() {
             "--demo" => options.demo = true,
+            "--tray-only" => options.tray_only = true,
             "--log-dir" | "--webview-data-dir" => {
                 let flag = args[index].as_str();
                 let value = args
@@ -343,6 +403,10 @@ fn parse_options(args: &[String]) -> Result<Options> {
         index += 1;
     }
     Ok(options)
+}
+
+fn startup_visible(tray_only: bool) -> bool {
+    !tray_only
 }
 
 fn choose_webview_dir(
@@ -431,6 +495,9 @@ fn main() {
     let data_dir = log_dir.parent().unwrap_or(&log_dir).to_path_buf();
 
     let result = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+            show_window(app);
+        }))
         .plugin(tauri_plugin_notification::init())
         .manage(Shared {
             inner: Mutex::new(Inner {
@@ -439,10 +506,12 @@ fn main() {
             }),
             next_key: AtomicU64::new(1),
             demo,
+            tray_only: options.tray_only,
             data_dir,
         })
         .invoke_handler(tauri::generate_handler![
             get_state,
+            get_startup_status,
             allow_once,
             always_allow,
             commands::read_log,
@@ -454,6 +523,13 @@ fn main() {
             let handle = app.handle().clone();
             app.manage(WebviewDir(webview_data_dir));
             build_tray(&handle).context("Tauri setup: tray icon")?;
+            build_window(
+                &handle,
+                &handle.state::<WebviewDir>().0,
+                startup_visible(options.tray_only),
+                options.tray_only,
+            )
+            .context("Tauri setup: dashboard window")?;
             publish(&handle);
             let click_handle = handle.clone();
             app.notification().on_action(move |action| {
@@ -515,5 +591,14 @@ mod startup_tests {
     #[test]
     fn missing_option_value_is_an_error() {
         assert!(parse_options(&["--webview-data-dir".into()]).is_err());
+    }
+
+    #[test]
+    fn tray_only_flag_parses_and_controls_startup_visibility() {
+        let options = parse_options(&["--tray-only".into(), "--demo".into()]).unwrap();
+        assert!(options.tray_only);
+        assert!(options.demo);
+        assert!(!startup_visible(options.tray_only));
+        assert!(startup_visible(parse_options(&[]).unwrap().tray_only));
     }
 }
